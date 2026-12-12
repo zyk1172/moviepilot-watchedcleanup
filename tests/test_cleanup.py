@@ -511,3 +511,93 @@ def test_directory_links_and_traversal(setup):
     for path in ["/", "/tmp/folder/../path", "relative/name", "//server/share", ""]:
         with pytest.raises(Blocked):
             storage.absolute(path)
+
+
+def test_detail_actions_respect_threshold_preview_and_busy_status(setup, monkeypatch):
+    path = setup.add(1)
+    plugin = WatchedCleanup()
+    plugin.systemconfig = setup.system
+    monkeypatch.setattr(plugin, "get_data_path", lambda: setup.log.path)
+    jobs = []
+
+    def schedule(job, func, name, delay, **kwargs):
+        jobs.append((func, kwargs))
+        return True
+
+    monkeypatch.setattr(plugin, "_schedule", schedule)
+    plugin.init_plugin(dict(setup.config, dry_run=True))
+    setup.pressure["percent"] = 85
+
+    assert plugin.queue_once(preview=False)["data"]["queued"]
+    assert not plugin.queue_once(preview=False)["data"]["queued"]
+    assert plugin.run_status()["data"]["queued"]
+    assert plugin.check() is None
+    func, kwargs = jobs.pop()
+    below_threshold = func(**kwargs)
+    assert below_threshold["planned"] == 0 and below_threshold["trigger"] == "manual"
+    assert path.exists() and setup.get().start_episode == 1
+
+    assert plugin.queue_once()["data"]["queued"]
+    func, kwargs = jobs.pop()
+    preview = func(**kwargs)
+    assert preview["planned"] == 1 and preview["preview"]
+    assert path.exists() and setup.get().start_episode == 1
+    assert not plugin.run_status()["data"]["queued"]
+
+    setup.pressure["percent"] = 91
+    plugin.init_plugin(dict(setup.config, dry_run=False))
+    assert plugin.queue_once(preview=False)["data"]["queued"]
+    func, kwargs = jobs.pop()
+    assert func(**kwargs)["removed"] == 1
+    assert not path.exists()
+    assert setup.get().start_episode == 2
+    assert (setup.download / path.name).exists()
+
+
+def test_manual_job_canceled_on_configuration_reload(setup, monkeypatch):
+    plugin = WatchedCleanup()
+    plugin.init_plugin(dict(setup.config, dry_run=False))
+    schedule = Mock(return_value=True)
+    monkeypatch.setattr(plugin, "_schedule", schedule)
+    plugin.queue_once(preview=False)
+    func = schedule.call_args.args[1]
+    plugin.init_plugin(dict(setup.config, enabled=False))
+    assert func(**schedule.call_args.kwargs) is None
+    assert not plugin.run_status()["data"]["queued"]
+
+
+def test_manual_routes_require_superuser(setup, monkeypatch):
+    from app.adapters.web.plugin.routes import FastAPIDynamicRouteRegistry
+    from app.api.dependencies.auth import get_current_active_user
+    from fastapi import FastAPI
+    from fastapi.security import HTTPBearer
+    from fastapi.testclient import TestClient
+
+    plugin = WatchedCleanup()
+    plugin.init_plugin(dict(setup.config, enabled=False))
+    schedule = Mock(return_value=True)
+    monkeypatch.setattr(plugin, "_schedule", schedule)
+    app = FastAPI()
+    is_admin = False
+    app.dependency_overrides[get_current_active_user] = lambda: NS(is_superuser=is_admin)
+    registry = FastAPIDynamicRouteRegistry(
+        app,
+        lambda: ["WatchedCleanup"],
+        lambda pid: [{**route, "path": f"/{pid}{route['path']}"} for route in plugin.get_api()],
+        HTTPBearer(),
+        HTTPBearer(),
+        "/api/v1/plugin",
+        Mock(),
+    )
+    registry.update("WatchedCleanup", "add")
+    client = TestClient(app)
+    url = "/api/v1/plugin/WatchedCleanup/run-once"
+    assert client.post(url, json={"preview": False}).status_code in (401, 403)
+    headers = {"Authorization": "Bearer test-only"}
+    assert client.post(url, json={"preview": False}, headers=headers).status_code == 403
+    is_admin = True
+    assert client.post(url, json={"preview": "false"}, headers=headers).status_code == 422
+    assert client.post(url, json={"preview": False}, headers=headers).status_code == 409
+    schedule.assert_not_called()
+    assert client.post(url, json={"preview": True}, headers=headers).json()["data"]["queued"]
+    schedule.assert_called_once()

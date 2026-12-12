@@ -106,9 +106,10 @@ class Cleanup:
     def __init__(self, host, journal, config, active):
         self.host, self.journal, self.config, self.active = host, journal, config, active
 
-    def run(self, manual=False):
+    def run(self, manual=False, *, trigger="scheduled"):
         self.preview = manual or self.config.get("dry_run") is not False
         self.report = new_report(self.preview)
+        self.report["trigger"] = trigger
         with self.journal.exclusive():
             try:
                 self.scan(manual)
