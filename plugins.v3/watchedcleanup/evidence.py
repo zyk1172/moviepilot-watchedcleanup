@@ -1,0 +1,254 @@
+"""从 MP 订阅、整理记录和选定用户的 Plex 分集建立一对一证据。"""
+
+import hashlib
+import json
+import re
+from collections import defaultdict
+from dataclasses import dataclass
+from pathlib import Path
+
+from .storage import Blocked, absolute, translate
+
+
+def digest(values):
+    return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def selection(sub):
+    """绑定活动身份，防止整数 ID 重用或用户换季后继承删除权限。"""
+    return digest(
+        [
+            sub.id,
+            sub.activity_key,
+            str(sub.media_source),
+            sub.media_id,
+            sub.season,
+            sub.episode_group,
+            sub.owner_identity,
+            sub.username,
+        ]
+    )
+
+
+def eligible(sub):
+    return bool(
+        sub
+        and sub.state == "R"
+        and sub.type == "电视剧"
+        and sub.activity_key
+        and sub.media_source
+        and sub.media_id
+        and (sub.season or 0) > 0
+        and not sub.best_version
+        and not getattr(sub, "best_version_full", False)
+        and (sub.start_episode or 1) >= 1
+    )
+
+
+def snapshot(sub):
+    return digest(
+        [
+            selection(sub),
+            sub.start_episode or 1,
+            sub.total_episode,
+            sub.state,
+            sub.best_version,
+            sub.save_path,
+            sub.name,
+            sub.year,
+            sub.manual_total_episode,
+        ]
+    )
+
+
+@dataclass(frozen=True)
+class Record:
+    rid: int
+    src: str
+    local_source: bool
+    dest: str
+    first: int
+    last: int
+
+
+def record_for(sub, row):
+    if (
+        not row
+        or not row.status
+        or row.type != sub.type
+        or row.dest_storage != "local"
+        or str(row.media_source) != str(sub.media_source)
+        or str(row.media_id) != str(sub.media_id)
+        or (row.episode_group or "") != (sub.episode_group or "")
+        or not row.src
+        or not row.dest
+    ):
+        return None
+    season = re.fullmatch(r"S(\d+)", row.seasons or "")
+    match = re.fullmatch(r"E(\d+)(?:-E(\d+))?", row.episodes or "")
+    if not season or int(season[1]) != sub.season or not match:
+        return None
+    first, last = int(match[1]), int(match[2] or match[1])
+    if first < 1 or last < first or last - first > 1000:
+        return None
+    dest = str(absolute(row.dest))
+    target = row.dest_fileitem or {}
+    if (
+        target.get("type", "file") != "file"
+        or target.get("storage", "local") != "local"
+        or (target.get("path") and str(absolute(target["path"])) != dest)
+    ):
+        return None
+    return Record(row.id, row.src, row.src_storage in (None, "", "local"), dest, first, last)
+
+
+def choose_user(base, name):
+    """用户切换失败时不能把当前连接账号当作替代用户。"""
+    if not name:
+        return base
+    account = base.myPlexAccount()
+
+    def matches(user):
+        return name.casefold() in {
+            str(value).casefold() for value in (user.id, user.username, getattr(user, "title", None)) if value
+        }
+
+    users = [u for u in [account, *account.users()] if matches(u)]
+    if len(users) != 1:
+        raise Blocked("指定的 Plex 用户不存在或不唯一")
+    if users[0] is account:
+        return base
+    # PlexAPI 在共享令牌为空时可能使用默认配置，必须验证切换结果。
+    token = users[0].get_token(base.machineIdentifier)
+    if not token or token == base._token:
+        raise Blocked("无法取得指定 Plex 用户的授权")
+    client = base.switchUser(users[0])
+    if client.machineIdentifier != base.machineIdentifier or client._token != token:
+        raise Blocked("Plex 用户身份校验失败")
+    return client
+
+
+def provider(sub):
+    source = str(sub.media_source)
+    return {"themoviedb": "tmdb"}.get(source, source) + "://" + str(sub.media_id)
+
+
+def show_matches(show, sub):
+    return show.type == "show" and provider(sub) in {g.id for g in show.guids or []}
+
+
+class PlexEvidence:
+    """只读查询选定用户。用 MP 连接账号检查全服会话、刷新指定目录。"""
+
+    def __init__(self, base, name, rules):
+        if not base or not base.machineIdentifier:
+            raise Blocked("Plex 连接不可用")
+        self.base = base
+        self.client = choose_user(base, name)
+        self.rules = rules
+        self.identity = digest([base.machineIdentifier, name, self.client._token])
+
+    def playing(self):
+        sessions = self.base.sessions()
+        if sessions is None:
+            raise Blocked("无法确认 Plex 活动会话")
+        return {str(item.ratingKey) for item in sessions}
+
+    def find_show(self, sub):
+        library = self.client.library
+        shows = library.search(title=sub.name, libtype="show", includeGuids=1)
+        matches = [s for s in shows if show_matches(s, sub)]
+        if not matches:
+            shows = library.search(guid=provider(sub), libtype="show", includeGuids=1)
+            matches = [s for s in shows if show_matches(s, sub)]
+        if len(matches) != 1:
+            raise Blocked("Plex 中未找到唯一匹配的剧集来源 ID")
+        return matches[0]
+
+    def _episode(self, item, playing):
+        paths = [part.file for part in item.iterParts()]
+        ok = (
+            item.type == "episode"
+            and item.isPlayed is True
+            and str(item.ratingKey) not in playing
+            and len(paths) == 1
+            and bool(paths[0])
+        )
+        return {
+            "id": int(item.ratingKey),
+            "parent": int(item.grandparentRatingKey),
+            "season": item.parentIndex,
+            "episode": item.index,
+            "watched": ok,
+            "path": paths[0] if len(paths) == 1 else "",
+            "section": item.librarySectionID,
+        }
+
+    def season(self, sub):
+        show = self.find_show(sub)
+        playing = self.playing()
+        entries = defaultdict(list)
+        owners = defaultdict(set)
+        for item in show.episodes():
+            if not item.index:
+                continue
+            if item.parentIndex != sub.season:
+                for part in item.iterParts():
+                    if part.file:
+                        owners[translate(part.file, self.rules)].add((item.parentIndex, item.index))
+                continue
+            entry = self._episode(item, playing)
+            if entry["parent"] != int(show.ratingKey):
+                raise Blocked("Plex 分集指向其他剧集")
+            for part in item.iterParts():
+                if part.file:
+                    owners[translate(part.file, self.rules)].add((item.parentIndex, item.index))
+            entries[item.index].append(entry)
+        return entries, owners
+
+    def verify(self, sub, entries):
+        playing = self.playing()
+        show = self.client.fetchItem(entries[0]["parent"])
+        if not show_matches(show, sub):
+            raise Blocked("Plex 剧集身份已变化")
+        for expected in entries:
+            item = self.client.fetchItem(expected["id"])
+            if self._episode(item, playing) != expected or not expected["watched"]:
+                raise Blocked("观看状态、播放会话或 Plex 文件已变化")
+
+    def refresh(self, folders):
+        for section, folder in sorted(folders):
+            self.base.library.sectionByID(section).update(path=folder)
+
+
+def match_group(sub, first, entries, owners, records, rules):
+    """一文件多集须由 MP、Plex 同时证明覆盖集合，不能拆分。"""
+    episode = entries.get(first, [])
+    if len(episode) != 1 or not episode[0]["watched"]:
+        raise Blocked(f"第 {first} 集未看完、播放中、缺失或版本不唯一")
+    dest = translate(episode[0]["path"], rules)
+    matched = records.get(dest, [])
+    if len(matched) != 1 or matched[0].first != first:
+        raise Blocked(f"第 {first} 集无法唯一对应 MP 整理记录")
+    record = matched[0]
+    if sub.total_episode and record.last > sub.total_episode:
+        raise Blocked("文件包含超出订阅范围的剧集")
+    expected = {(sub.season, i) for i in range(first, record.last + 1)}
+    if owners[dest] != expected:
+        raise Blocked("合并文件的季集范围不一致")
+    group = []
+    for number in range(first, record.last + 1):
+        choices = entries.get(number, [])
+        if (
+            len(choices) != 1
+            or not choices[0]["watched"]
+            or not choices[0]["section"]
+            or translate(choices[0]["path"], rules) != dest
+        ):
+            raise Blocked("合并文件包含未看、播放中或无法确认的剧集")
+        group.append(choices[0])
+    return record, group
+
+
+def folder(entry):
+    return entry["section"], str(Path(entry["path"]).parent)

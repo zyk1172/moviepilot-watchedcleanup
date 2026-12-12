@@ -1,0 +1,39 @@
+name: MoviePilot V3 plugin
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: jxxghp/MoviePilot
+          ref: 50a780670081f9341c16c2f5d1aaa85ca328a1c1 # v3.3.3
+          path: .host
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.15"
+          enable-cache: true
+          cache-dependency-glob: ".host/uv.lock"
+      - name: Install locked MoviePilot environment
+        run: uv sync --project .host --locked --python 3.14
+      - name: Lint and verify formatting
+        run: |
+          .host/.venv/bin/ruff check plugins.v3 tests
+          .host/.venv/bin/ruff format --check plugins.v3 tests
+      - name: Test plugin in isolated V3 host
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+          PYTHONPATH: ${{ github.workspace }}/.host
+        run: .host/.venv/bin/python -m pytest -p tests.conftest -q tests
