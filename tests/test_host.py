@@ -27,7 +27,15 @@ def test_loader():
     assert cls.plugin_name == meta["name"] and cls.plugin_desc == meta["description"]
     plugin.init_plugin()
     form, defaults = plugin.get_form()
-    assert form and defaults["dry_run"] and not plugin.get_state()
+    assert defaults["dry_run"] and not plugin.get_state()
+    settings = form[0]["content"]
+    status = next(item for item in settings if item["props"].get("model") == "enabled")
+    assert status["component"] == "VBtnToggle"
+    assert [(button["text"], button["props"]["value"]) for button in status["content"]] == [
+        ("停用插件", False),
+        ("启用插件", True),
+    ]
+    assert any(item["text"] == "暂无可管理的在订剧季。" for item in settings)
     assert plugin.get_service() == [] and plugin.get_api() == []
     plugin.init_plugin({"enabled": True})
     (service,) = plugin.get_service()
