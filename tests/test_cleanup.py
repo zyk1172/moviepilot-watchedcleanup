@@ -1,0 +1,508 @@
+"""隔离的 MoviePilot 事务 + 本地文件系统 + 模拟 Plex 传输层。"""
+
+import json
+import os
+from dataclasses import replace
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+from xml.etree import ElementTree as ET
+
+import pytest
+from app.chain.download import DownloadChain
+from app.chain.media import MediaChain
+from app.db.models.subscribe import Subscribe
+from app.db.models.transferhistory import TransferHistory
+from app.db.oper.subscribe import SubscribeOper
+from app.plugins.watchedcleanup import WatchedCleanup, engine, storage
+from app.plugins.watchedcleanup.engine import Cleanup, Journal
+from app.plugins.watchedcleanup.evidence import selection
+from app.plugins.watchedcleanup.moviepilot import MoviePilot
+from app.plugins.watchedcleanup.storage import Blocked
+from app.schemas.types import MediaType
+from app.sdk.services import MediaServerHelper
+from plexapi.video import Episode
+
+
+def video(index, filename, played=True):
+    """使用真实 PlexAPI 分集解析，未看完的条目只带非零续播位置。"""
+    node = ET.Element(
+        "Video",
+        type="episode",
+        parentIndex="1",
+        index=str(index),
+        ratingKey=str(index + 100),
+        grandparentRatingKey="80",
+        librarySectionID="5",
+        key=f"/library/metadata/{index + 100}",
+        viewCount="1" if played else "0",
+        viewOffset="0" if played else "50000",
+    )
+    ET.SubElement(ET.SubElement(node, "Media"), "Part", file="/plex/" + filename)
+    return Episode(Mock(), node, initpath=node.get("key"))
+
+
+@pytest.fixture
+def setup(tmp_path, db, monkeypatch):
+    base = tmp_path.resolve()
+    library, download, journal = (base / name for name in ("library", "download", "journal"))
+    for root in library, download, journal:
+        root.mkdir()
+    identity = dict(type="电视剧", media_source="themoviedb", media_id="925")
+    sub = db.add(
+        Subscribe(
+            name="星海",
+            username="tester",
+            state="R",
+            season=1,
+            start_episode=1,
+            total_episode=5,
+            lack_episode=1,
+            note=[],
+            filter="keep",
+            **identity,
+        )
+    )
+    sid = sub.id
+    system = NS(
+        get=lambda _: [
+            {
+                "library_path": str(library),
+                "library_storage": "local",
+                "download_path": str(download),
+                "storage": "local",
+            }
+        ]
+    )
+    episodes = []
+    section = Mock()
+    show = NS(type="show", ratingKey=80, guids=[NS(id="tmdb://925")], episodes=lambda: episodes)
+    plex = NS(
+        machineIdentifier="test",
+        _token="demo",
+        sessions=lambda: [],
+        library=NS(search=lambda **kw: [show], sectionByID=lambda _: section),
+        fetchItem=lambda key: show if key == 80 else next(e for e in episodes if e.ratingKey == key),
+    )
+    monkeypatch.setattr(
+        MediaServerHelper, "get_service", lambda *a, **kw: NS(instance=NS(get_plex=lambda: plex))
+    )
+    host = MoviePilot(system)
+    config = dict(
+        enabled=True,
+        dry_run=False,
+        subscriptions=[selection(sub)],
+        roots=[str(library)],
+        mapping=f"/plex => {library}",
+        server="test",
+        threshold=90,
+        notify=False,
+    )
+    pressure = {"percent": 91}
+
+    def measure(path):
+        return replace(actual_measure(path), total=100, free=100 - pressure["percent"])
+
+    actual_measure = storage.measure
+    monkeypatch.setattr(storage, "measure", measure)
+    monkeypatch.setattr(engine, "measure", measure)
+    monkeypatch.setattr(
+        MediaChain,
+        "recognize_media",
+        lambda *a, **kw: NS(type=MediaType.TV, seasons={1: [1, 2, 3, 4, 5]}, title_year="星海"),
+    )
+    monkeypatch.setattr(
+        DownloadChain,
+        "get_no_exists_info",
+        lambda *a, **kw: (
+            False,
+            {
+                925: {
+                    1: NS(
+                        season=1,
+                        episodes=[1, 2, 3, 4, 5],
+                        total_episode=5,
+                        start_episode=1,
+                        require_complete_coverage=False,
+                    )
+                }
+            },
+        ),
+    )
+
+    def add(first, last=None, watched=True, root=library):
+        name = f"S01E{first:02}.mkv"
+        src, dest = download / name, root / name
+        src.write_bytes(b"sample")
+        os.link(src, dest)
+        span = f"E{first:02}" + (f"-E{last:02}" if last else "")
+        db.add(
+            TransferHistory(
+                src=str(src),
+                src_storage="local",
+                dest=str(dest),
+                dest_storage="local",
+                seasons="S01",
+                episodes=span,
+                status=True,
+                mode="link",
+                dest_fileitem=dict(path=str(dest), type="file", storage="local"),
+                **identity,
+            )
+        )
+        for i in range(first, (last or first) + 1):
+            episodes.append(video(i, name, watched))
+        return dest
+
+    log = Journal(journal)
+
+    def runner():
+        return Cleanup(host, log, config, lambda: True)
+
+    return NS(
+        add=add,
+        config=config,
+        host=host,
+        sid=sid,
+        get=lambda: host.get(sid),
+        section=section,
+        run=lambda manual=False: runner().run(manual),
+        log=log,
+        library=library,
+        download=download,
+        episodes=episodes,
+        plex=plex,
+        show=show,
+        pressure=pressure,
+        system=system,
+        tmp=base,
+    )
+
+
+def test_real_host_and_hardlinks(setup):
+    env = setup
+    first, second = env.add(1), env.add(2)
+    skipped, later = env.add(3, watched=False), env.add(4)
+    note = first.with_suffix(".nfo")
+    note.write_text("metadata")
+    report = env.run()
+    assert report["removed"] == 2, report
+    assert not report["errors"] and not report["rows"][0]["error"], report
+    assert env.get().start_episode == 3 and env.get().filter == "keep"
+    assert not first.exists() and not second.exists()
+    assert skipped.exists() and later.exists() and note.exists()
+    assert (env.download / first.name).read_bytes() == b"sample"
+    assert len(list(env.host.records(env.get()))) == 4
+    env.section.update.assert_called_once_with(path="/plex")
+    assert env.run()["removed"] == 0
+    # 使用宿主自己的缺集计算验证不会补订已清理的 1-2 集。
+    _, missing = env.host.chain.resolve_subscribe_missing(
+        subscribe=env.get(),
+        meta=NS(),
+        mediainfo=NS(type=MediaType.TV, seasons={1: [1, 2, 3, 4, 5]}),
+        mediakey=925,
+    )
+    assert set(missing[925][1].episodes) == {3, 4, 5}
+
+
+@pytest.mark.parametrize("percent,count", [(89, 0), (90, 0), (91, 1)])
+def test_strict_threshold(setup, percent, count):
+    setup.pressure["percent"] = percent
+    path = setup.add(1)
+    result = setup.run()
+    assert result["removed"] == count, result
+    assert path.exists() == (count == 0)
+
+
+def test_preview_and_scheduler(setup, monkeypatch):
+    path = setup.add(1)
+    setup.pressure["percent"] = 30
+    assert setup.run(manual=True)["planned"] == 1
+    setup.pressure["percent"] = 93
+    setup.config["dry_run"] = True
+    assert setup.run()["planned"] == 1
+    plugin = WatchedCleanup()
+    plugin.systemconfig = setup.system
+    monkeypatch.setattr(plugin, "get_data_path", lambda: setup.log.path)
+    monkeypatch.setattr(plugin, "_schedule", Mock(return_value=True))
+    monkeypatch.setattr(plugin, "update_config", Mock())
+    plugin.init_plugin(dict(setup.config, enabled=False, dry_run=False, once=True))
+    plugin._schedule.assert_called_once()
+    assert not plugin.update_config.call_args.args[0]["once"]
+    assert plugin.preview_once()["planned"] == 1
+    assert setup.get().start_episode == 1 and path.exists()
+    assert str(path) in json.dumps(plugin.get_page(), ensure_ascii=False)
+    assert selection(setup.get()) in json.dumps(plugin.get_form())
+
+
+def test_multi_episode_and_final(setup):
+    path = setup.add(1, 2)
+    setup.episodes[1].viewCount = 0
+    assert setup.run()["removed"] == 0 and path.exists()
+    setup.episodes[1].viewCount = 1
+    setup.add(3, 5)
+    result = setup.run()
+    assert result["removed"] == 5, result
+    assert setup.get().start_episode == 6
+    assert not path.exists()
+
+
+def test_skip_and_resume(setup):
+    setup.add(3)
+    assert setup.run()["removed"] == 0
+    SubscribeOper().update(setup.sid, {"start_episode": 3})
+    assert setup.run()["removed"] == 1
+    assert setup.get().start_episode == 4
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "offline",
+        "playing",
+        "user",
+        "mismatch",
+        "mapping",
+        "duplicate",
+        "unselected",
+        "paused",
+        "other_download",
+        "wrong_root",
+        "symbolic_link",
+        "missing",
+        "changed_key",
+    ],
+)
+def test_fail_closed(setup, case):
+    path = setup.add(1)
+    if case == "offline":
+        setup.plex.sessions = Mock(side_effect=RuntimeError("private information"))
+    elif case == "playing":
+        setup.plex.sessions = lambda: [NS(ratingKey=101)]
+    elif case == "user":
+        setup.config["user"] = "unavailable"
+    elif case == "mismatch":
+        setup.show.guids[0].id = "tmdb://123"
+    elif case == "mapping":
+        setup.config["mapping"] = "/plex => /unrelated"
+    elif case == "duplicate":
+        setup.episodes.append(setup.episodes[0])
+    elif case == "unselected":
+        setup.config["subscriptions"] = []
+    elif case == "paused":
+        SubscribeOper().update(setup.sid, {"state": "S"})
+    elif case == "other_download":
+        setup.system.get = lambda _: [
+            dict(
+                storage="local",
+                download_path=str(setup.library),
+                library_path=str(setup.library),
+                library_storage="local",
+            )
+        ]
+    elif case == "wrong_root":
+        setup.config["roots"] = [str(setup.download)]
+    elif case == "symbolic_link":
+        path.unlink()
+        path.symlink_to(setup.download / path.name)
+    elif case == "missing":
+        path.rename(path.with_suffix(".saved"))
+    elif case == "changed_key":
+        SubscribeOper().update(setup.sid, {"activity_key": "other"})
+    report = setup.run()
+    assert report["removed"] == 0 and setup.get().start_episode == 1, report
+    assert "private information" not in json.dumps(report)
+    assert path.exists() or case == "missing"
+    assert (setup.download / path.name).exists()
+
+
+def test_concurrent_edit(setup, monkeypatch):
+    path = setup.add(1)
+    advance = setup.host.advance
+
+    def race(sub, target):
+        SubscribeOper().update(sub.id, {"start_episode": 5})
+        advance(sub, target)
+
+    monkeypatch.setattr(setup.host, "advance", race)
+    assert setup.run()["rows"][0]["error"]
+    assert path.exists() and setup.get().start_episode == 5
+
+
+def test_commit_failure(setup, monkeypatch):
+    path = setup.add(1)
+    with monkeypatch.context() as changes:
+        changes.setattr(setup.host, "advance", Mock(side_effect=RuntimeError("failure")))
+        assert setup.run()["removed"] == 0
+    assert path.exists() and setup.get().start_episode == 1
+    assert setup.run()["removed"] == 1
+
+
+def test_journal_recovers_partial_failure(setup, monkeypatch):
+    one, two = setup.add(1), setup.add(2)
+    real = engine.inspect_file
+
+    def fail_second(record, *args, **kw):
+        if kw.get("remove") and record.first == 2:
+            raise PermissionError()
+        return real(record, *args, **kw)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(engine, "inspect_file", fail_second)
+        assert setup.run()["removed"] == 1
+    assert not one.exists() and two.exists() and setup.get().start_episode == 3
+    assert setup.run()["removed"] == 1 and not two.exists()
+    assert setup.run()["removed"] == 0
+
+
+def test_replaced_after_commit(setup, monkeypatch):
+    path = setup.add(1)
+    advance = setup.host.advance
+
+    def swap(sub, target):
+        advance(sub, target)
+        path.unlink()
+        path.write_text("replacement")
+
+    monkeypatch.setattr(setup.host, "advance", swap)
+    assert setup.run()["removed"] == 0 and setup.run()["removed"] == 0
+    assert path.read_text() == "replacement"
+
+
+def test_separate_disks(setup, monkeypatch):
+    other = setup.tmp / "other"
+    other.mkdir()
+    first = setup.add(1)
+    second = setup.add(2, root=other)
+    setup.config.update(roots=[str(setup.library), str(other)], mapping=f"/plex => {setup.library}")
+    setup.episodes[1].media[0].parts[0].file = str(second)
+    get = setup.system.get
+    setup.system.get = lambda k: [*get(k), dict(library_storage="local", library_path=str(other))]
+    measure = storage.measure
+    monkeypatch.setattr(
+        storage,
+        "measure",
+        lambda path: replace(measure(path), device=999999, free=50) if path == str(other) else measure(path),
+    )
+    result = setup.run()
+    assert len(result["disks"]) == 2
+    assert not first.exists() and second.exists() and setup.get().start_episode == 2, result
+
+
+def test_lock_and_history(setup):
+    with setup.log.exclusive(), pytest.raises(Blocked):
+        setup.run()
+    for i in range(104):
+        setup.log.save_report({"id": i})
+    history = setup.log.read("history", [])
+    assert len(history) == 100 and history[0]["id"] == 103 and history[-1]["id"] == 4
+
+
+def test_pressure_drops_mid_run(setup, monkeypatch):
+    first, second = setup.add(1), setup.add(2)
+    actual = engine.inspect_file
+
+    def dropping(record, *args, **kw):
+        result = actual(record, *args, **kw)
+        if kw.get("remove"):
+            setup.pressure["percent"] = 60
+        return result
+
+    monkeypatch.setattr(engine, "inspect_file", dropping)
+    report = setup.run()
+    assert report["removed"] == 2 and report["disks"][0]["delta"] == 31
+    assert not first.exists() and not second.exists()
+
+
+def test_user_switch_and_wrong_identity(setup):
+    from app.plugins.watchedcleanup.evidence import choose_user
+
+    user = NS(username="viewer", id=2, title="Guest", get_token=lambda _: "viewer-test")
+    account = NS(username="admin", id=1, users=lambda: [user])
+    setup.plex.myPlexAccount = lambda: account
+    setup.plex.switchUser = lambda _: setup.plex
+    with pytest.raises(Blocked):
+        choose_user(setup.plex, "viewer")
+    selected = NS(machineIdentifier=setup.plex.machineIdentifier, _token="viewer-test")
+    setup.plex.switchUser = lambda _: selected
+    assert choose_user(setup.plex, "2") is selected
+    assert choose_user(setup.plex, "admin") is setup.plex
+    assert choose_user(setup.plex, "") is setup.plex
+
+
+def test_changed_watch_state_before_update(setup):
+    file = setup.add(1)
+    index = 0
+
+    def sessions():
+        nonlocal index
+        index += 1
+        return [NS(ratingKey=101)] if index > 1 else []
+
+    setup.plex.sessions = sessions
+    assert setup.run()["removed"] == 0
+    assert setup.get().start_episode == 1 and file.exists()
+
+
+def test_interruption_after_commit(setup, monkeypatch):
+    file = setup.add(1)
+    real = setup.host.advance
+
+    def interrupt(*args):
+        real(*args)
+        raise InterruptedError()
+
+    with monkeypatch.context() as changes:
+        changes.setattr(setup.host, "advance", interrupt)
+        assert setup.run()["removed"] == 0
+    assert file.exists() and setup.get().start_episode == 2
+    assert setup.run()["removed"] == 1 and not file.exists()
+
+
+def test_lock_released_on_error(setup, monkeypatch):
+    with monkeypatch.context() as changes:
+        changes.setattr(setup.log, "save_report", Mock(side_effect=OSError()))
+        with pytest.raises(OSError):
+            setup.run()
+    with setup.log.exclusive():
+        assert setup.log.path.exists()
+
+
+def test_notification_and_delayed_check(setup, monkeypatch):
+    setup.add(1)
+    plugin = WatchedCleanup()
+    plugin.systemconfig = setup.system
+    monkeypatch.setattr(plugin, "get_data_path", lambda: setup.log.path)
+    monkeypatch.setattr(plugin, "_schedule", Mock(return_value=True))
+    monkeypatch.setattr(plugin, "post_message", Mock())
+    plugin.init_plugin(dict(setup.config, notify=True))
+    result = plugin.check()
+    assert result["removed"] == 1 and result["disks"][0]["delta"] == 0
+    plugin._schedule.assert_called_once()
+    plugin.post_message.assert_called_once()
+    assert str(setup.download) not in json.dumps(setup.log.read("history", []))
+    setup.pressure["percent"] = 75
+    plugin.recheck(result["id"])
+    assert setup.log.read("history", [])[0]["disks"][0]["later"] == 16
+
+
+def test_unmounted_and_same_disk(setup):
+    paths = [str(setup.library), str(setup.download), str(setup.tmp / "absent")]
+    mounts, failed = storage.volumes(paths)
+    assert failed == paths[-1:]
+    assert len(storage.disk_rows(mounts, 90)) == 1
+
+
+@pytest.mark.parametrize("bad", [0, 100, -2, "NaN", "", None, True])
+def test_invalid_threshold(setup, bad):
+    path = setup.add(1)
+    setup.config["threshold"] = bad
+    assert setup.run()["errors"] and path.exists()
+
+
+def test_directory_links_and_traversal(setup):
+    alias = setup.tmp / "alias"
+    alias.symlink_to(setup.library, target_is_directory=True)
+    assert not storage.volumes([str(alias)])[0]
+    for path in ["/", "/tmp/folder/../path", "relative/name", "//server/share", ""]:
+        with pytest.raises(Blocked):
+            storage.absolute(path)
