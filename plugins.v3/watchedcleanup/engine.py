@@ -1,4 +1,4 @@
-"""每轮先固定超线卷。按订阅提交起始集，持久化可恢复的逐文件操作。"""
+"""按触发条件筛选清理范围，提交起始集并记录可恢复的逐文件操作。"""
 
 import json
 import os
@@ -10,7 +10,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from .evidence import Record, digest, eligible, folder, match_group, selection
+from .evidence import Record, current_record, digest, eligible, folder, match_group, selection
 from .storage import Blocked, directory, disk_rows, inspect_file, measure, volumes
 
 
@@ -41,7 +41,7 @@ class Journal:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise Blocked("已有清理或预演正在运行") from exc
+                raise Blocked("已有清理或检查任务正在运行") from exc
             yield
 
     def read(self, key, default):
@@ -79,10 +79,19 @@ def remeasure(disks, key):
             continue
 
 
-def threshold(value):
-    if not str(value).isdigit() or not 1 <= int(value) <= 99:
-        raise Blocked("阈值必须是 1 至 99 的整数")
-    return int(value)
+def cleanup_condition(config):
+    """仅验证当前选中的条件，旧配置保留按存储使用率执行的规则。"""
+    mode = config.get("trigger_mode", "storage")
+    if mode == "storage":
+        raw, maximum, message = config.get("threshold", 90), 99, "存储阈值必须是 1 至 99 的整数"
+    elif mode == "episodes":
+        raw, maximum, message = config.get("episode_threshold", 20), 99999, "在库集数必须是 1 至 99999 的整数"
+    else:
+        raise Blocked("请选择有效的清理触发条件")
+    raw = str(raw)
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 5 or not 1 <= int(raw) <= maximum:
+        raise Blocked(message)
+    return mode, int(raw)
 
 
 def new_report(preview):
@@ -124,21 +133,24 @@ class Cleanup:
         config = self.config
         if not manual and config.get("enabled") is not True:
             raise Blocked("插件未启用")
-        limit = threshold(config.get("threshold", 90))
+        mode, limit = cleanup_condition(config) if not manual else (None, None)
+        self.report["condition"] = {"mode": mode, "limit": limit}
         self.roots, self.downloads = self.host.directories(config)
         mounts, failed = volumes(self.roots)
-        self.report["disks"] = disk_rows(mounts, limit)
+        storage_limit = limit if mode == "storage" else None
+        self.report["disks"] = disk_rows(mounts, storage_limit)
         self.report["errors"].extend("目录或挂载不可用 " + name for name in failed)
-        self.mounts = {name: v for name, v in mounts.items() if manual or v.over(limit)}
+        self.mounts = (
+            mounts
+            if storage_limit is None
+            else {name: volume for name, volume in mounts.items() if volume.over(storage_limit)}
+        )
         if not self.mounts:
             return
         selected = config.get("subscriptions")
         if not isinstance(selected, list) or not selected:
             raise Blocked("尚未勾选在订剧集")
-        self.plex = self.host.plex(config)
-        self.scope = digest(
-            [self.plex.identity, config.get("server"), config.get("mapping"), sorted(self.roots)]
-        )
+        self.plex = None
         found = set()
         for sub in self.host.subscriptions():
             if not eligible(sub) or (key := selection(sub)) not in selected:
@@ -156,7 +168,7 @@ class Cleanup:
             }
             self.report["rows"].append(row)
             try:
-                self.process(sub, row)
+                self.process(sub, row, limit if mode == "episodes" else None)
             except Exception as exc:
                 row["error"] = reason(exc)
             if not self.active():
@@ -164,11 +176,40 @@ class Cleanup:
         if set(selected) - found:
             self.report["errors"].append("部分勾选的订阅已结束、暂停或身份变化，已跳过")
 
-    def plan(self, sub, row):
-        entries, owners = self.plex.season(sub)
+    def connect_plex(self):
+        if self.plex is None:
+            config = self.config
+            self.plex = self.host.plex(config)
+            self.scope = digest(
+                [self.plex.identity, config.get("server"), config.get("mapping"), sorted(self.roots)]
+            )
+
+    def records_by_path(self, sub):
         records = defaultdict(list)
         for record in self.host.records(sub):
             records[record.dest].append(record)
+        return records
+
+    def count_episodes(self, sub, records):
+        """按当前订阅范围统计实际存在的分集，同一集的多个版本只算一次。"""
+        first = sub.start_episode or 1
+        episodes = set()
+        for matches in records.values():
+            try:
+                record = current_record(matches)
+                last = min(record.last, sub.total_episode) if sub.total_episode else record.last
+                begin = max(first, record.first)
+                if begin > last:
+                    continue
+                inspect_file(record, self.mounts, self.downloads)
+                self.host.check_record(sub, record)
+            except Blocked, OSError:
+                continue
+            episodes.update(range(begin, last + 1))
+        return len(episodes)
+
+    def plan(self, sub, row, records):
+        entries, owners = self.plex.season(sub)
         first = sub.start_episode or 1
         tasks = []
         while not sub.total_episode or first <= sub.total_episode:
@@ -179,6 +220,12 @@ class Cleanup:
             except (Blocked, OSError) as exc:
                 row["note"] = reason(exc)
                 break
+            try:
+                torrent = self.host.torrent_for(record, self.downloads)
+            except (Blocked, OSError) as exc:
+                row["retained_torrent"] = True
+                row["note"] = f"第 {first} 集整包保留：{reason(exc)}"
+                break
             tasks.append(
                 {
                     "record": asdict(record),
@@ -187,10 +234,72 @@ class Cleanup:
                     "root": volume.root,
                     "mount": list(volume.identity),
                     "group": group,
+                    "torrent": list(torrent) if torrent else None,
                 }
             )
             first = record.last + 1
-        return {"old": sub.start_episode or 1, "new": first, "scope": self.scope, "tasks": tasks}
+        tasks, packs = self.keep_complete_packs(tasks, row)
+        start = sub.start_episode or 1
+        return {
+            "old": start,
+            "new": tasks[-1]["record"]["last"] + 1 if tasks else start,
+            "scope": self.scope,
+            "tasks": tasks,
+            "packs": packs,
+        }
+
+    def keep_complete_packs(self, tasks, row):
+        """整包需要完全落在可清理的连续区间内，截断时也保留所有跨越截断点的种子。"""
+        groups = defaultdict(list)
+        for index, task in enumerate(tasks):
+            if task["torrent"]:
+                groups[tuple(task["torrent"])].append(index)
+        cutoff = len(tasks)
+        inventories = {}
+        for torrent, positions in groups.items():
+            try:
+                sources = {tasks[index]["record"]["src"] for index in positions}
+                manifest = self.host.torrent_videos(torrent)
+                if manifest != sources:
+                    raise Blocked("种子内仍有未看完或尚未核实的分集")
+            except (Blocked, OSError) as exc:
+                if positions[0] < cutoff:
+                    cutoff = positions[0]
+                    row["note"] = f"第 {tasks[cutoff]['record']['first']} 集整包保留：{reason(exc)}"
+            else:
+                inventories[torrent] = manifest
+        for positions in reversed(list(groups.values())):
+            if positions[0] < cutoff <= positions[-1]:
+                cutoff = positions[0]
+                row["note"] = f"第 {tasks[cutoff]['record']['first']} 集整包保留：同一种子跨越可清理范围"
+        if cutoff < len(tasks):
+            row["retained_torrent"] = True
+        packs = [
+            {"torrent": list(torrent), "videos": sorted(inventories[torrent])}
+            for torrent, positions in groups.items()
+            if positions[0] < cutoff
+        ]
+        return tasks[:cutoff], packs
+
+    def verify_packs(self, plan, *, retry=False):
+        """核对待办里的任务归属，历史待办也必须具备完整的种子证据。"""
+        packs = {tuple(pack["torrent"]): set(pack["videos"]) for pack in plan.get("packs", [])}
+        pending_torrents = set()
+        for task in plan["tasks"]:
+            record = Record(**task["record"])
+            if retry and self.already_absent(task, Path(record.dest)):
+                continue
+            current = self.host.torrent_for(record, self.downloads)
+            expected = tuple(task.get("torrent") or ()) or None
+            if current != expected:
+                raise Blocked("种子归属已变化或缺少整包核验记录")
+            if current is not None:
+                if record.src not in packs.get(current, set()):
+                    raise Blocked("源文件缺少完整的种子清单核验记录")
+                pending_torrents.add(current)
+        for torrent in pending_torrents:
+            if packs.get(torrent) != self.host.torrent_videos(torrent):
+                raise Blocked("种子文件清单已变化，整包保留")
 
     def current(self, sub, start):
         if not self.active():
@@ -205,19 +314,20 @@ class Cleanup:
     def check_task(self, sub, task, *, remove=False):
         volume = self.mounts.get(task["root"])
         if not volume or list(volume.identity) != task["mount"]:
-            raise Blocked("原存储卷未触发、已卸载或发生变化")
+            raise Blocked("原存储卷不在本轮清理范围、已卸载或发生变化")
         record = Record(**task["record"])
-        self.host.check_record(sub, record)
         if remove:
             self.plex.verify(sub, task["group"])
             self.current(sub, sub.start_episode or 1)
+        self.host.check_record(sub, record)
         inspect_file(record, self.mounts, self.downloads, expected=task["stamp"], remove=remove)
 
-    def process(self, sub, row):
+    def process(self, sub, row, episode_limit):
         key = "pending-" + selection(sub)
         pending = self.journal.read(key, None)
         retry = bool(pending and row["old"] == pending["new"])
         if retry:
+            self.connect_plex()
             if pending["scope"] != self.scope:
                 raise Blocked("有待恢复的清理，原 Plex 用户、路径映射或监测目录已变化")
             row["old"] = pending["old"]
@@ -226,7 +336,14 @@ class Cleanup:
         else:
             if pending and row["old"] != pending["old"]:
                 raise Blocked("待恢复记录与当前订阅起始集不一致，已停止")
-            plan = self.plan(sub, row)
+            records = self.records_by_path(sub)
+            if episode_limit is not None:
+                row["episode_count"] = self.count_episodes(sub, records)
+                if row["episode_count"] <= episode_limit:
+                    row["note"] = f"当前在库 {row['episode_count']} 集，未超过 {episode_limit} 集。"
+                    return
+            self.connect_plex()
+            plan = self.plan(sub, row, records)
         row["new"] = plan["new"]
         if not plan["tasks"]:
             return
@@ -247,6 +364,7 @@ class Cleanup:
         if self.preview:
             return
         if not retry:
+            self.verify_packs(plan)
             # 成批复核观看状态，避免在提交前对每集重复请求整部剧及全服会话。
             entries, owners = self.plex.season(sub)
             for task in plan["tasks"]:
@@ -262,6 +380,11 @@ class Cleanup:
             self.host.advance(sub, plan["new"])
         updated = self.current(sub, plan["new"])
         row["committed"] = True
+        self.verify_packs(plan, retry=retry)
+        unchecked_packs = defaultdict(list)
+        for task in plan["tasks"]:
+            if task.get("torrent"):
+                unchecked_packs[tuple(task["torrent"])].append(task)
         folders = set()
         try:
             for task, item in zip(list(plan["tasks"]), row["files"], strict=True):
@@ -271,6 +394,13 @@ class Cleanup:
                     if retry and self.already_absent(task, path):
                         item["status"] = "文件已不存在"
                     else:
+                        if task.get("torrent"):
+                            siblings = unchecked_packs.pop(tuple(task["torrent"]), [])
+                            for sibling in siblings:
+                                if retry and self.already_absent(sibling, Path(sibling["record"]["dest"])):
+                                    continue
+                                self.plex.verify(updated, sibling["group"])
+                                self.check_task(updated, sibling)
                         self.check_task(updated, task, remove=True)
                         item["status"] = "已移除"
                         self.report["removed"] += item["last"] - item["first"] + 1

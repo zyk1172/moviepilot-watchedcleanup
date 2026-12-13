@@ -7,7 +7,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from .storage import Blocked, absolute, translate
+from .storage import Blocked, absolute, hard_link_sources, translate
 
 
 def digest(values):
@@ -69,6 +69,8 @@ class Record:
     dest: str
     first: int
     last: int
+    downloader: str = ""
+    download_hash: str = ""
 
 
 def record_for(sub, row):
@@ -99,7 +101,31 @@ def record_for(sub, row):
         or (target.get("path") and str(absolute(target["path"])) != dest)
     ):
         return None
-    return Record(row.id, row.src, row.src_storage in (None, "", "local"), dest, first, last)
+    return Record(
+        row.id,
+        row.src,
+        row.src_storage in (None, "", "local"),
+        dest,
+        first,
+        last,
+        row.downloader or "",
+        (row.download_hash or "").lower(),
+    )
+
+
+def current_record(records):
+    """同一文件有多条整理记录时，只采用可用硬链接证据确认的当前版本。"""
+    if len(records) == 1:
+        return records[0]
+    if not records:
+        raise Blocked("找不到对应的 MP 整理记录")
+    if len({(record.dest, record.first, record.last) for record in records}) != 1:
+        raise Blocked("同一库文件的整理记录季集范围冲突")
+    sources = hard_link_sources(records[0].dest, {record.src for record in records if record.local_source})
+    matching = [record for record in records if record.local_source and record.src in sources]
+    if len(matching) != 1:
+        raise Blocked("同一库文件有多条整理记录，无法确认唯一的当前硬链接来源")
+    return matching[0]
 
 
 def choose_user(base, name):
@@ -227,10 +253,12 @@ def match_group(sub, first, entries, owners, records, rules):
     if len(episode) != 1 or not episode[0]["watched"]:
         raise Blocked(f"第 {first} 集未看完、播放中、缺失或版本不唯一")
     dest = translate(episode[0]["path"], rules)
-    matched = records.get(dest, [])
-    if len(matched) != 1 or matched[0].first != first:
-        raise Blocked(f"第 {first} 集无法唯一对应 MP 整理记录")
-    record = matched[0]
+    try:
+        record = current_record(records.get(dest, []))
+    except Blocked as exc:
+        raise Blocked(f"第 {first} 集：{exc}") from exc
+    if record.first != first:
+        raise Blocked(f"第 {first} 集与 MP 整理记录的起始集不符")
     if sub.total_episode and record.last > sub.total_episode:
         raise Blocked("文件包含超出订阅范围的剧集")
     expected = {(sub.season, i) for i in range(first, record.last + 1)}

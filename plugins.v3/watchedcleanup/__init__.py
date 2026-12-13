@@ -17,18 +17,18 @@ from fastapi import Body, Depends, HTTPException
 from pydantic import StrictBool
 
 from . import views
-from .engine import Cleanup, Journal, reason, remeasure, threshold
+from .engine import Cleanup, Journal, cleanup_condition, reason, remeasure
 from .moviepilot import MoviePilot
 from .storage import disk_rows, volumes
 
 
 class WatchedCleanup(_PluginBase):
-    """仅在选定媒体库卷超线后推进订阅、移除连续已看分集。"""
+    """定时检查触发条件，推进订阅并移除连续已看分集。"""
 
     plugin_name = "已看剧集清理"
     plugin_desc = "按磁盘使用率和 Plex 已看状态推进订阅起始集，清理媒体库中的连续已看剧集。"
     plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"
@@ -60,8 +60,8 @@ class WatchedCleanup(_PluginBase):
         if self._config.get("once") is True:
             self._config["once"] = False
             self.update_config(self._config)
-            if not self._schedule("preview", self.preview_once, "已看剧集清理 · 预演", 3):
-                self._problem = "预演任务未能注册，请在调度服务就绪后重试"
+            if not self._schedule("preview", self.preview_once, "已看剧集清理 · 检查可清理文件", 3):
+                self._problem = "检查任务未能注册，请在调度服务就绪后重试"
 
     def _schedule(self, job, func, name, delay, **kwargs):
         try:
@@ -88,7 +88,7 @@ class WatchedCleanup(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "dependencies": admin,
-                "summary": "手动执行一次清理或预演",
+                "summary": "手动清理或检查可清理文件",
             },
             {
                 "path": "/run-status",
@@ -101,7 +101,7 @@ class WatchedCleanup(_PluginBase):
         ]
 
     def queue_once(self, preview: Annotated[StrictBool, Body(embed=True)] = True):
-        """使用宿主调度器提交一次性任务。正式执行沿用已保存的开关和阈值。"""
+        """使用宿主调度器提交一次性任务。手动执行沿用已保存的清理条件和开关。"""
         with self._run_gate:
             if self._stopped or (not preview and not self.get_state()):
                 raise HTTPException(409, "请先在设置中启用插件并保存")
@@ -112,7 +112,7 @@ class WatchedCleanup(_PluginBase):
             self._run_error = ""
             is_preview = preview or self._config.get("dry_run") is not False
 
-        name = "预演" if is_preview else "手动执行"
+        name = "检查可清理文件" if is_preview else "手动清理"
         if not self._schedule(
             f"manual-{ticket}", self._run, f"已看剧集清理 · {name}", 0, manual=preview, ticket=ticket
         ):
@@ -140,7 +140,7 @@ class WatchedCleanup(_PluginBase):
         return [
             {
                 "id": "WatchedCleanup.Check",
-                "name": "已看剧集清理 · 检查存储",
+                "name": "已看剧集清理 · 检查清理条件",
                 "trigger": self._trigger,
                 "func": self.check,
                 "kwargs": {},
@@ -255,7 +255,8 @@ class WatchedCleanup(_PluginBase):
             subs = host.subscriptions()
             roots, _ = host.directories(self._config)
             mounts, failed = volumes(roots)
-            disks = disk_rows(mounts, threshold(self._config["threshold"]))
+            mode, limit = cleanup_condition(self._config)
+            disks = disk_rows(mounts, limit if mode == "storage" else None)
             errors.extend("目录或挂载不可用 " + name for name in failed)
         except Exception as exc:
             errors.append(reason(exc))
@@ -265,12 +266,12 @@ class WatchedCleanup(_PluginBase):
         return views.page(self._config, *self._data(), self.run_status()["data"], self.__class__.__name__)
 
     def get_dashboard_meta(self):
-        return [{"key": "storage", "name": "已看剧集 · 存储空间"}]
+        return [{"key": "storage", "name": "已看剧集清理"}]
 
     def get_dashboard(self, key="storage", **kwargs):
         disks, _, history, _ = self._data()
         return (
             {"cols": 12, "md": 6},
-            {"title": "已看剧集 · 存储空间", "refresh": 120},
+            {"title": "已看剧集清理", "refresh": 120},
             views.dashboard(disks, history),
         )
