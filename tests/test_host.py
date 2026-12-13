@@ -38,7 +38,11 @@ def test_loader(ui_nodes):
     tabs, window = [item for item in settings if item["props"].get("model") == "trigger_mode"]
     assert (tabs["component"], window["component"]) == ("VTabs", "VWindow")
     for tab, panel, mode, field in zip(
-        tabs["content"], window["content"], ("storage", "episodes"), ("threshold", "episode_threshold"), strict=True
+        tabs["content"],
+        window["content"],
+        ("storage", "episodes"),
+        ("threshold", "episode_threshold"),
+        strict=True,
     ):
         assert tab["props"]["value"] == panel["props"]["value"] == mode
         assert tab["props"]["aria-controls"] == panel["props"]["id"]
