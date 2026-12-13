@@ -1,7 +1,9 @@
 """隔离的 MoviePilot 事务 + 本地文件系统 + 模拟 Plex 传输层。"""
 
+import asyncio
 import json
 import os
+from concurrent.futures import Future
 from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -14,7 +16,7 @@ from app.db.models.downloadhistory import DownloadFiles
 from app.db.models.subscribe import Subscribe
 from app.db.models.transferhistory import TransferHistory
 from app.db.oper.subscribe import SubscribeOper
-from app.plugins.watchedcleanup import WatchedCleanup, engine, storage
+from app.plugins.watchedcleanup import WatchedCleanup, engine, moviepilot, storage
 from app.plugins.watchedcleanup.engine import Cleanup, Journal
 from app.plugins.watchedcleanup.evidence import selection
 from app.plugins.watchedcleanup.moviepilot import MoviePilot
@@ -533,6 +535,44 @@ def test_failed_progress_rechecks_only_the_matching_subscription(setup, monkeypa
         assert stored["rows"][0]["progress_refreshed"]
         assert not stored["errors"] and not engine.progress_failures(stored)
     assert keep.exists() and not removed.exists() and (setup.download / removed.name).exists()
+
+
+@pytest.mark.parametrize("case", ["confirmed", "wrong-identity", "missing-unknown", "subscription-changed"])
+def test_progress_refresh_reuses_host_media_and_checks_before_writing(setup, monkeypatch, case):
+    sub = setup.get()
+    loop = object()
+
+    def submit(lookup, target):
+        assert target is loop
+        future = Future()
+        future.set_result(asyncio.run(lookup))
+        return future
+
+    async def recognize(_chain, **kwargs):
+        assert str(kwargs["media_source"]) == str(sub.media_source)
+        assert kwargs["media_id"] == sub.media_id and kwargs["episode_group"] == sub.episode_group
+        return NS(
+            type=MediaType.TV,
+            media_source=sub.media_source,
+            media_id="124" if case == "wrong-identity" else sub.media_id,
+            episode_group=sub.episode_group,
+        )
+
+    def resolve(**kwargs):
+        if case == "subscription-changed":
+            SubscribeOper().update(sub.id, {"start_episode": 2})
+        return (case != "missing-unknown"), {}
+
+    monkeypatch.setattr(moviepilot, "run_coroutine_threadsafe", submit)
+    monkeypatch.setattr(MediaChain, "async_recognize_media", recognize)
+    monkeypatch.setattr(setup.host.chain, "resolve_subscribe_missing", resolve)
+    if case == "confirmed":
+        setup.host.refresh_from_media(sub, loop)
+        assert setup.get().lack_episode == 0 and setup.get().start_episode == 1
+    else:
+        with pytest.raises(Blocked):
+            setup.host.refresh_from_media(sub, loop)
+        assert setup.get().lack_episode == sub.lack_episode
 
 
 def test_unmounted_and_same_disk(setup):
