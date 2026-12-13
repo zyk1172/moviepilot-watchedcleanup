@@ -5,6 +5,7 @@ import json
 import re
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 from .storage import Blocked, absolute, hard_link_sources, translate
@@ -71,6 +72,7 @@ class Record:
     last: int
     downloader: str = ""
     download_hash: str = ""
+    organized_at: str = ""
 
 
 def record_for(sub, row):
@@ -110,6 +112,7 @@ def record_for(sub, row):
         last,
         row.downloader or "",
         (row.download_hash or "").lower(),
+        str(getattr(row, "date", None) or ""),
     )
 
 
@@ -231,6 +234,83 @@ class PlexEvidence:
                     owners[translate(part.file, self.rules)].add((item.parentIndex, item.index))
             entries[item.index].append(entry)
         return entries, owners
+
+    def watched_history(self, sub, record):
+        """仅为已缺失的库条目确认同账号、同库、同季集的 Plex 观看历史。"""
+        try:
+            since = int(datetime.fromisoformat(record.organized_at).timestamp())
+        except ValueError:
+            raise Blocked("整理时间不明，无法关联观看历史") from None
+
+        def names(account):
+            return {
+                str(value).strip().casefold()
+                for key in ("name", "title", "username", "email")
+                if (value := getattr(account, key, None))
+            }
+
+        identities = names(self.client.myPlexAccount())
+        accounts = [str(account.id) for account in self.base.systemAccounts() if names(account) & identities]
+        if len(accounts) != 1 or not accounts[0].isdigit():
+            raise Blocked("无法确认 Plex 观看历史属于当前账号")
+        account = accounts[0]
+        show = self.find_show(sub)
+        section_id = str(show.librarySectionID)
+        section = self.client.library.sectionByID(section_id)
+        same_title = [
+            str(item.ratingKey)
+            for item in section.search(title=show.title, libtype="show")
+            if item.title == show.title
+        ]
+        if same_title != [str(show.ratingKey)]:
+            raise Blocked("Plex 媒体库存在同名剧集，无法关联缺失分集的历史")
+        sessions = self.base.sessions()
+        if sessions is None:
+            raise Blocked("无法确认 Plex 活动会话")
+        for item in sessions:
+            if (
+                str(getattr(item, "librarySectionID", "")) == section_id
+                and getattr(item, "grandparentTitle", None) == show.title
+                and getattr(item, "parentIndex", None) == sub.season
+                and getattr(item, "index", None) == record.first
+            ):
+                raise Blocked("Plex 仍有该集的播放会话")
+
+        page_size = 200
+        for offset in range(0, 4000, page_size):
+            data = self.base.query(
+                "/status/sessions/history/all",
+                params={
+                    "accountID": account,
+                    "librarySectionID": section_id,
+                    "viewedAt>": since - 1,
+                    "sort": "viewedAt:desc",
+                    "X-Plex-Container-Start": offset,
+                    "X-Plex-Container-Size": page_size,
+                },
+                timeout=10,
+            )
+            for item in data:
+                event = item.attrib
+                viewed = event.get("viewedAt", "")
+                if (
+                    event.get("accountID") == account
+                    and event.get("librarySectionID") == section_id
+                    and event.get("type") == "episode"
+                    and event.get("grandparentTitle") == show.title
+                    and event.get("grandparentRatingKey") in (None, str(show.ratingKey))
+                    and event.get("grandparentGuid") in (None, getattr(show, "guid", None))
+                    and event.get("parentIndex") == str(sub.season)
+                    and event.get("index") == str(record.first)
+                    and viewed.isdigit()
+                    and int(viewed) >= since
+                    and event.get("historyKey")
+                ):
+                    return event["historyKey"]
+            total = data.get("totalSize")
+            if len(data) < page_size or (total and offset + len(data) >= int(total)):
+                break
+        raise Blocked("Plex 当前账号没有可核实的该集观看历史")
 
     def verify(self, sub, entries):
         playing = self.playing()

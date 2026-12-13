@@ -170,8 +170,8 @@ def hard_link_sources(dest, sources):
     return matched
 
 
-def inspect_file(record, mounts, downloads, *, expected=None, remove=False):
-    """删除前重新打开父目录，核实卷、文件身份和原件边界。"""
+def inspect_file(record, mounts, downloads, *, expected=None, remove=False, absent=False):
+    """重新打开父目录，核实挂载卷和路径，再验证文件身份或确认文件缺失。"""
     path = absolute(record.dest)
     volume = root_for(path, mounts)
     if path.suffix.lower() not in VIDEO or path == Path(volume.root):
@@ -183,7 +183,16 @@ def inspect_file(record, mounts, downloads, *, expected=None, remove=False):
     if measure(volume.root).identity != volume.identity:
         raise Blocked("媒体库挂载已变化")
     with directory(path.parent) as fd:
-        item = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        if os.fstat(fd).st_dev != volume.device:
+            raise Blocked("文件目录所在磁盘不符")
+        try:
+            item = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if absent:
+                return None, 0, volume
+            raise
+        if absent:
+            raise Blocked("库文件重新出现，需重新核对")
         if not stat.S_ISREG(item.st_mode) or item.st_dev != volume.device:
             raise Blocked("文件类型或所在磁盘不符")
         if record.local_source:

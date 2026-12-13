@@ -623,18 +623,21 @@ def metric(name, value, icon):
 def episode_row(item, preview):
     first, last = item["first"], item["last"]
     episode = f"E{first:02}" if first == last else f"E{first:02}–E{last:02}"
-    status = "符合清理条件" if preview else item["status"]
+    missing = item["status"] == "已看且库文件缺失"
+    status = "符合清理条件" if preview and not missing else item["status"]
     icon, color = {
         "符合清理条件": ("file-search-outline", "primary"),
         "已移除": ("check-circle-outline", "success"),
         "文件已不存在": ("file-remove-outline", "secondary"),
+        "已看且库文件缺失": ("check-circle-outline", "secondary"),
         "等待重新核验": ("alert-circle-outline", "warning"),
     }.get(status, ("clock-outline", "secondary"))
     fields = [
         label(episode, "text-body-2 font-weight-bold"),
         chip(status, icon, color),
-        label(size(item["size"]), "text-caption"),
     ]
+    if not missing:
+        fields.append(label(size(item["size"]), "text-caption"))
     if item["links"] > 1:
         fields.append(chip("硬链接", "link-variant", "secondary"))
     return node(
@@ -648,17 +651,20 @@ def series_panel(report, row):
     preview = report["preview"]
     files = row["files"]
     finished = sum(f["last"] - f["first"] + 1 for f in files if f["status"] == "已移除")
+    cleanable = sum(f["last"] - f["first"] + 1 for f in files if f["status"] != "已看且库文件缺失")
     if row["error"]:
         status = chip("有异常", "alert-circle-outline", "warning")
     elif "episode_count" in row and row["episode_count"] <= report["condition"]["limit"]:
         status = chip("未超过阈值", "counter", "secondary")
     elif row.get("retained_torrent") and not finished and not (preview and files):
         status = chip("整包保留", "package-variant-closed", "warning")
-    elif preview and files:
-        status = chip(f"可清理 {sum(f['last'] - f['first'] + 1 for f in files)} 集", "file-search-outline")
+    elif preview and cleanable:
+        status = chip(f"可清理 {cleanable} 集", "file-search-outline")
     elif finished:
         status = chip(f"移除 {finished} 集", "check-circle-outline", "success")
-    elif files and all(f["status"] == "文件已不存在" for f in files):
+    elif files and not cleanable:
+        status = chip("库文件已缺失", "check-circle-outline", "secondary")
+    elif files and all(f["status"] in ("文件已不存在", "已看且库文件缺失") for f in files):
         status = chip("待办已处理", "check-circle-outline", "success")
     else:
         status = chip("已跳过", "minus-circle-outline", "secondary")
