@@ -1,15 +1,19 @@
 """MoviePilot V3 接入。只读整理历史，订阅变更复用宿主事务与事件。"""
 
+from pathlib import Path, PurePosixPath
+
 from app.chain.subscribe import SubscribeChain
 from app.chain.subscribe.completion import SubscriptionActor
+from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.subscribe import SubscribeOper
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.schemas.query import QueryPageRequest, TransferHistoryFilter
 from app.schemas.types import MediaType, SystemConfigKey
+from app.sdk.config import settings
 from app.sdk.services import MediaServerHelper
 
 from .evidence import PlexEvidence, current_record, eligible, record_for, snapshot
-from .storage import Blocked, absolute, mappings
+from .storage import VIDEO, Blocked, absolute, mappings
 
 
 class MoviePilot:
@@ -17,6 +21,7 @@ class MoviePilot:
         self.system = systemconfig
         self.chain = SubscribeChain()
         self.history = TransferHistoryOper()
+        self.download_history = DownloadHistoryOper()
 
     def choices(self):
         roots, downloads = set(), set()
@@ -76,6 +81,64 @@ class MoviePilot:
             matches.append(match)
         if current_record(matches) != record:
             raise Blocked("库文件对应的当前整理记录已改变")
+
+    def torrent_for(self, record, downloads):
+        """识别源文件所属的任务，下载区缺失种子信息时无法按单集处理。"""
+        candidates = set()
+        if record.downloader and record.download_hash:
+            candidates.add((record.downloader, record.download_hash))
+        for item in self.download_history.get_files_by_fullpath(record.src):
+            if item.state != 1:
+                continue
+            if not item.downloader or not item.download_hash:
+                raise Blocked("下载记录缺少种子标识")
+            candidates.add((item.downloader, item.download_hash.lower()))
+        if len(candidates) > 1:
+            raise Blocked("源文件关联多个下载任务")
+        if candidates:
+            (torrent,) = candidates
+            if (record.downloader and record.downloader != torrent[0]) or (
+                record.download_hash and record.download_hash != torrent[1]
+            ):
+                raise Blocked("下载记录与整理记录的种子标识不一致")
+            return torrent
+        if (
+            record.downloader
+            or record.download_hash
+            or (record.local_source and any(absolute(record.src).is_relative_to(root) for root in downloads))
+        ):
+            raise Blocked("无法确认下载文件所属的种子")
+        return None
+
+    def torrent_videos(self, torrent):
+        """实时读取完整的种子文件清单，包括未下载或未整理的分集。"""
+        downloader, download_hash = torrent
+        matches = [
+            task
+            for task in self.chain.list_torrents(
+                hashs=[download_hash], downloader=downloader, include_all_tags=True
+            )
+            or []
+            if task.downloader == downloader and (task.hash or "").lower() == download_hash
+        ]
+        if len(matches) != 1 or not matches[0].save_path:
+            raise Blocked("无法确认下载器中的种子及保存路径")
+        save_path = absolute(str(matches[0].save_path))
+        files = self.chain.torrent_files(download_hash, downloader=downloader)
+        if not files:
+            raise Blocked("无法读取完整的种子文件清单")
+        extensions = VIDEO | {extension.lower() for extension in settings.RMT_MEDIAEXT}
+        videos = set()
+        for item in files:
+            name = item.name
+            path = PurePosixPath(name)
+            if not path.parts or path.is_absolute() or ".." in path.parts or "\\" in name or "\0" in name:
+                raise Blocked("种子文件清单包含无效路径")
+            if path.suffix.lower() in extensions:
+                videos.add(str(Path(save_path, path)))
+        if not videos:
+            raise Blocked("种子文件清单没有可识别的视频")
+        return videos
 
     def get(self, sid):
         return self.chain.subscription_repository.get(sid)

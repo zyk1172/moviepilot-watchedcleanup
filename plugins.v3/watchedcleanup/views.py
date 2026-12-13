@@ -519,6 +519,8 @@ def series_panel(report, row):
     else:
         status = chip("已跳过", "minus-circle-outline", "secondary")
     heading = row_layout(label(row["name"], "text-body-2 font-weight-bold"), status)
+    if row.get("retained_torrent"):
+        heading["content"].append(chip("整包保留", "package-variant-closed", "warning"))
     if "episode_count" in row:
         heading["content"].append(label(f"在库 {row['episode_count']} 集", "text-caption"))
     if row["new"] != row["old"]:

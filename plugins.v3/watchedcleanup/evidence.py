@@ -69,6 +69,8 @@ class Record:
     dest: str
     first: int
     last: int
+    downloader: str = ""
+    download_hash: str = ""
 
 
 def record_for(sub, row):
@@ -99,7 +101,16 @@ def record_for(sub, row):
         or (target.get("path") and str(absolute(target["path"])) != dest)
     ):
         return None
-    return Record(row.id, row.src, row.src_storage in (None, "", "local"), dest, first, last)
+    return Record(
+        row.id,
+        row.src,
+        row.src_storage in (None, "", "local"),
+        dest,
+        first,
+        last,
+        row.downloader or "",
+        (row.download_hash or "").lower(),
+    )
 
 
 def current_record(records):

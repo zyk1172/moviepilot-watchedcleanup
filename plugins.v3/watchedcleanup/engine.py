@@ -220,6 +220,12 @@ class Cleanup:
             except (Blocked, OSError) as exc:
                 row["note"] = reason(exc)
                 break
+            try:
+                torrent = self.host.torrent_for(record, self.downloads)
+            except (Blocked, OSError) as exc:
+                row["retained_torrent"] = True
+                row["note"] = f"第 {first} 集整包保留：{reason(exc)}"
+                break
             tasks.append(
                 {
                     "record": asdict(record),
@@ -228,10 +234,72 @@ class Cleanup:
                     "root": volume.root,
                     "mount": list(volume.identity),
                     "group": group,
+                    "torrent": list(torrent) if torrent else None,
                 }
             )
             first = record.last + 1
-        return {"old": sub.start_episode or 1, "new": first, "scope": self.scope, "tasks": tasks}
+        tasks, packs = self.keep_complete_packs(tasks, row)
+        start = sub.start_episode or 1
+        return {
+            "old": start,
+            "new": tasks[-1]["record"]["last"] + 1 if tasks else start,
+            "scope": self.scope,
+            "tasks": tasks,
+            "packs": packs,
+        }
+
+    def keep_complete_packs(self, tasks, row):
+        """整包需要完全落在可清理的连续区间内，截断时也保留所有跨越截断点的种子。"""
+        groups = defaultdict(list)
+        for index, task in enumerate(tasks):
+            if task["torrent"]:
+                groups[tuple(task["torrent"])].append(index)
+        cutoff = len(tasks)
+        inventories = {}
+        for torrent, positions in groups.items():
+            try:
+                sources = {tasks[index]["record"]["src"] for index in positions}
+                manifest = self.host.torrent_videos(torrent)
+                if manifest != sources:
+                    raise Blocked("种子内仍有未看完或尚未核实的分集")
+            except (Blocked, OSError) as exc:
+                if positions[0] < cutoff:
+                    cutoff = positions[0]
+                    row["note"] = f"第 {tasks[cutoff]['record']['first']} 集整包保留：{reason(exc)}"
+            else:
+                inventories[torrent] = manifest
+        for positions in reversed(list(groups.values())):
+            if positions[0] < cutoff <= positions[-1]:
+                cutoff = positions[0]
+                row["note"] = f"第 {tasks[cutoff]['record']['first']} 集整包保留：同一种子跨越可清理范围"
+        if cutoff < len(tasks):
+            row["retained_torrent"] = True
+        packs = [
+            {"torrent": list(torrent), "videos": sorted(inventories[torrent])}
+            for torrent, positions in groups.items()
+            if positions[0] < cutoff
+        ]
+        return tasks[:cutoff], packs
+
+    def verify_packs(self, plan, *, retry=False):
+        """核对待办里的任务归属，历史待办也必须具备完整的种子证据。"""
+        packs = {tuple(pack["torrent"]): set(pack["videos"]) for pack in plan.get("packs", [])}
+        pending_torrents = set()
+        for task in plan["tasks"]:
+            record = Record(**task["record"])
+            if retry and self.already_absent(task, Path(record.dest)):
+                continue
+            current = self.host.torrent_for(record, self.downloads)
+            expected = tuple(task.get("torrent") or ()) or None
+            if current != expected:
+                raise Blocked("种子归属已变化或缺少整包核验记录")
+            if current is not None:
+                if record.src not in packs.get(current, set()):
+                    raise Blocked("源文件缺少完整的种子清单核验记录")
+                pending_torrents.add(current)
+        for torrent in pending_torrents:
+            if packs.get(torrent) != self.host.torrent_videos(torrent):
+                raise Blocked("种子文件清单已变化，整包保留")
 
     def current(self, sub, start):
         if not self.active():
@@ -296,6 +364,7 @@ class Cleanup:
         if self.preview:
             return
         if not retry:
+            self.verify_packs(plan)
             # 成批复核观看状态，避免在提交前对每集重复请求整部剧及全服会话。
             entries, owners = self.plex.season(sub)
             for task in plan["tasks"]:
@@ -311,6 +380,11 @@ class Cleanup:
             self.host.advance(sub, plan["new"])
         updated = self.current(sub, plan["new"])
         row["committed"] = True
+        self.verify_packs(plan, retry=retry)
+        unchecked_packs = defaultdict(list)
+        for task in plan["tasks"]:
+            if task.get("torrent"):
+                unchecked_packs[tuple(task["torrent"])].append(task)
         folders = set()
         try:
             for task, item in zip(list(plan["tasks"]), row["files"], strict=True):
@@ -320,6 +394,13 @@ class Cleanup:
                     if retry and self.already_absent(task, path):
                         item["status"] = "文件已不存在"
                     else:
+                        if task.get("torrent"):
+                            siblings = unchecked_packs.pop(tuple(task["torrent"]), [])
+                            for sibling in siblings:
+                                if retry and self.already_absent(sibling, Path(sibling["record"]["dest"])):
+                                    continue
+                                self.plex.verify(updated, sibling["group"])
+                                self.check_task(updated, sibling)
                         self.check_task(updated, task, remove=True)
                         item["status"] = "已移除"
                         self.report["removed"] += item["last"] - item["first"] + 1

@@ -10,6 +10,7 @@ from xml.etree import ElementTree as ET
 import pytest
 from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
+from app.db.models.downloadhistory import DownloadFiles
 from app.db.models.subscribe import Subscribe
 from app.db.models.transferhistory import TransferHistory
 from app.db.oper.subscribe import SubscribeOper
@@ -45,7 +46,8 @@ def video(index, filename, played=True):
 def setup(tmp_path, db, monkeypatch):
     base = tmp_path.resolve()
     library, download, journal = (base / name for name in ("library", "download", "journal"))
-    for root in library, download, journal:
+    managed_download = base / "managed-download"
+    for root in library, download, journal, managed_download:
         root.mkdir()
     identity = dict(type="电视剧", media_source="themoviedb", media_id="925")
     sub = db.add(
@@ -68,7 +70,7 @@ def setup(tmp_path, db, monkeypatch):
             {
                 "library_path": str(library),
                 "library_storage": "local",
-                "download_path": str(download),
+                "download_path": str(managed_download),
                 "storage": "local",
             }
         ]
@@ -129,9 +131,9 @@ def setup(tmp_path, db, monkeypatch):
         ),
     )
 
-    def add(first, last=None, watched=True, root=library):
+    def add(first, last=None, watched=True, root=library, torrent=None):
         name = f"S01E{first:02}.mkv"
-        src, dest = download / name, root / name
+        src, dest = (managed_download if torrent else download) / name, root / name
         src.write_bytes(b"sample")
         os.link(src, dest)
         span = f"E{first:02}" + (f"-E{last:02}" if last else "")
@@ -146,6 +148,7 @@ def setup(tmp_path, db, monkeypatch):
                 status=True,
                 mode="link",
                 dest_fileitem=dict(path=str(dest), type="file", storage="local"),
+                **(dict(downloader="test-downloader", download_hash=torrent) if torrent else {}),
                 **identity,
             )
         )
@@ -169,6 +172,7 @@ def setup(tmp_path, db, monkeypatch):
         log=log,
         library=library,
         download=download,
+        managed_download=managed_download,
         episodes=episodes,
         plex=plex,
         show=show,
@@ -820,3 +824,165 @@ def test_duplicate_hardlink_source_is_rechecked_before_removal(setup, db, monkey
     assert report["removed"] == 0 and setup.get().start_episode == 2
     assert report["rows"][0]["files"][0]["status"] == "等待重新核验"
     assert target.read_bytes() == b"current" and current.read_bytes() == b"replaced source"
+
+
+def torrent_manifest(setup, monkeypatch, videos):
+    instances = {
+        torrent: NS(downloader="test-downloader", hash=torrent, save_path=str(setup.managed_download))
+        for torrent in videos
+    }
+    monkeypatch.setattr(
+        setup.host.chain,
+        "list_torrents",
+        lambda *, hashs, downloader, include_all_tags: [instances[key] for key in hashs if key in videos],
+    )
+    monkeypatch.setattr(
+        setup.host.chain,
+        "torrent_files",
+        lambda key, *, downloader: [NS(name=path) for path in videos.get(key, [])],
+    )
+    return videos
+
+
+@pytest.mark.parametrize("mode", ["storage", "episodes"])
+def test_torrent_stays_until_all_episodes_are_watched(setup, monkeypatch, mode):
+    first = setup.add(1, torrent="pack-a")
+    second = setup.add(2, torrent="pack-a", watched=False)
+    torrent_manifest(setup, monkeypatch, {"pack-a": [first.name, second.name, "info.nfo"]})
+    setup.config.update(trigger_mode=mode, episode_threshold=1)
+
+    report = setup.run()
+    assert report["removed"] == 0 and report["rows"][0]["retained_torrent"]
+    assert first.exists() and second.exists() and setup.get().start_episode == 1
+    assert setup.run(manual=True)["planned"] == 0
+
+    setup.episodes[1].viewCount = 1
+    report = setup.run()
+    assert report["removed"] == 2 and not report["rows"][0].get("retained_torrent")
+    assert setup.get().start_episode == 3
+    assert not first.exists() and not second.exists()
+    assert (setup.managed_download / first.name).exists() and (setup.managed_download / second.name).exists()
+
+
+def test_torrent_video_missing_from_library_keeps_other_members(setup, monkeypatch):
+    first = setup.add(1, torrent="pack-a")
+    torrent_manifest(setup, monkeypatch, {"pack-a": [first.name, "S01E02.mkv"]})
+    result = setup.run()
+    assert result["removed"] == 0 and result["rows"][0]["retained_torrent"]
+    assert setup.get().start_episode == 1 and first.exists()
+
+
+def test_earlier_complete_torrent_can_be_cleaned_before_retained_torrent(setup, monkeypatch):
+    earlier = setup.add(1, torrent="pack-a")
+    first = setup.add(2, torrent="pack-b")
+    second = setup.add(3, torrent="pack-b", watched=False)
+    torrent_manifest(setup, monkeypatch, {"pack-a": [earlier.name], "pack-b": [first.name, second.name]})
+    report = setup.run()
+    assert report["removed"] == 1 and report["rows"][0]["retained_torrent"]
+    assert setup.get().start_episode == 2
+    assert not earlier.exists() and first.exists() and second.exists()
+
+
+def test_interleaved_torrents_are_kept_when_boundary_would_split_them(setup, monkeypatch):
+    one = setup.add(1, torrent="pack-a")
+    two = setup.add(2, torrent="pack-b")
+    three = setup.add(3, torrent="pack-a")
+    four = setup.add(4, torrent="pack-b", watched=False)
+    torrent_manifest(setup, monkeypatch, {"pack-a": [one.name, three.name], "pack-b": [two.name, four.name]})
+    report = setup.run()
+    assert report["removed"] == 0 and report["rows"][0]["retained_torrent"]
+    assert setup.get().start_episode == 1 and all(path.exists() for path in (one, two, three, four))
+
+
+def test_download_history_recovers_torrent_membership_when_transfer_hash_is_missing(setup, db, monkeypatch):
+    target = setup.add(1)
+    src = setup.download / target.name
+    db.add(
+        DownloadFiles(
+            download_hash="pack-a",
+            downloader="test-downloader",
+            fullpath=str(src),
+            savepath=str(src.parent),
+            filepath=src.name,
+            state=1,
+        )
+    )
+    torrent_manifest(setup, monkeypatch, {"pack-a": [target.name, "S01E02.mkv"]})
+    monkeypatch.setattr(
+        setup.host.chain,
+        "list_torrents",
+        lambda **kw: [
+            NS(downloader="test-downloader", hash="pack-a", save_path=str(src.parent)),
+        ],
+    )
+    report = setup.run()
+    assert report["removed"] == 0 and report["rows"][0]["retained_torrent"]
+    assert target.exists() and setup.get().start_episode == 1
+
+
+def test_unavailable_downloader_retains_torrent(setup, monkeypatch):
+    target = setup.add(1, torrent="pack-a")
+    torrent_manifest(setup, monkeypatch, {"pack-a": []})
+    report = setup.run()
+    assert report["removed"] == 0 and report["rows"][0]["retained_torrent"]
+    assert target.exists() and setup.get().start_episode == 1
+
+
+def test_torrent_inventory_change_blocks_before_subscription_advance(setup, monkeypatch):
+    first = setup.add(1, torrent="pack-a")
+    videos = torrent_manifest(setup, monkeypatch, {"pack-a": [first.name]})
+    original = setup.host.torrent_videos
+
+    def add_member_after_scan(torrent):
+        manifest = original(torrent)
+        videos["pack-a"].append("S01E02.mkv")
+        return manifest
+
+    monkeypatch.setattr(setup.host, "torrent_videos", add_member_after_scan)
+    report = setup.run()
+    assert report["rows"][0]["error"]
+    assert report["removed"] == 0 and setup.get().start_episode == 1 and first.exists()
+
+
+def test_torrent_removal_retries_from_journal_without_removing_sources(setup, monkeypatch):
+    first, second = setup.add(1, torrent="pack-a"), setup.add(2, torrent="pack-a")
+    torrent_manifest(setup, monkeypatch, {"pack-a": [first.name, second.name]})
+    original = engine.inspect_file
+
+    def fail_second(record, *args, **kwargs):
+        if kwargs.get("remove") and record.first == 2:
+            raise PermissionError()
+        return original(record, *args, **kwargs)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(engine, "inspect_file", fail_second)
+        assert setup.run()["removed"] == 1
+    assert not first.exists() and second.exists()
+    assert setup.run()["removed"] == 1 and not second.exists()
+    assert all((setup.managed_download / path.name).exists() for path in (first, second))
+
+
+def test_late_plex_change_keeps_pack_before_first_unlink(setup, monkeypatch):
+    first, second = setup.add(1, torrent="pack-a"), setup.add(2, torrent="pack-a")
+    torrent_manifest(setup, monkeypatch, {"pack-a": [first.name, second.name]})
+    original = setup.host.advance
+
+    def change_watch_status(sub, new):
+        original(sub, new)
+        setup.episodes[1].viewCount = 0
+
+    monkeypatch.setattr(setup.host, "advance", change_watch_status)
+    report = setup.run()
+    assert report["removed"] == 0 and first.exists() and second.exists()
+    assert report["rows"][0]["files"][0]["status"] == "等待重新核验"
+    setup.episodes[1].viewCount = 1
+    assert setup.run()["removed"] == 2
+
+
+def test_source_in_download_directory_without_torrent_evidence_is_protected(setup):
+    target = setup.add(1)
+    get = setup.system.get
+    setup.system.get = lambda key: [{**config, "download_path": str(setup.download)} for config in get(key)]
+    report = setup.run()
+    assert report["removed"] == 0 and target.exists() and setup.get().start_episode == 1
+    assert report["rows"][0]["retained_torrent"]
