@@ -48,7 +48,15 @@ def alert(text, kind="info", **props):
         type=kind,
         variant="tonal",
         density="compact",
-        children=[node("span", text, style="color:rgb(var(--v-theme-on-surface))")],
+        children=[
+            node(
+                "VSheet",
+                text,
+                tag="span",
+                style="background:transparent;color:rgb(var(--v-theme-on-surface))",
+                **{"class": "no-blur"},
+            ),
+        ],
         **props,
     )
 
@@ -61,7 +69,7 @@ def sub_item(sub):
 
 
 def form_label(text, css="text-body-2"):
-    return node("VSheet", text, tag="span", color="transparent", **{"class": f"d-block {css}"})
+    return node("VSheet", text, tag="span", color="transparent", **{"class": f"no-blur d-block {css}"})
 
 
 def subscription_picker(subs):
@@ -83,7 +91,7 @@ def subscription_picker(subs):
             tag="span",
             children=[thumbnail],
             **{
-                "class": "rounded d-flex align-center justify-center bg-surface-variant",
+                "class": "no-blur rounded d-flex align-center justify-center bg-surface-variant",
                 "style": "width:32px;height:44px;flex:none;overflow:hidden",
             },
         )
@@ -91,18 +99,20 @@ def subscription_picker(subs):
         # FormRender 将 show 作为表达式处理。只把剧名和季号作为 JSON 字符串字面量插入。
         search_text = dumps(f"{sub.name.lower()} s{sub.season:02} 第{sub.season}季")
         visible = f'{search_text}.includes(String(subscription_filter || "").trim().toLowerCase())'
-        pressed = f'{{{{ (subscriptions || []).includes("{item["value"]}") }}}}'
+        selected = f'(subscriptions || []).includes("{item["value"]}")'
         cards.append(
             node(
                 "VBtn",
                 value=item["value"],
                 type="button",
-                variant="outlined",
+                variant="tonal",
+                color="primary",
+                border=True,
                 height=64,
                 minWidth=0,
                 show=visible,
                 title=f"{item['title']} · {item['props']['subtitle']}",
-                **{"class": "rounded-lg text-none", "aria-pressed": pressed},
+                **{"class": "rounded-lg text-none", "aria-pressed": f"{{{{ {selected} }}}}"},
                 children=[
                     node(
                         "VSheet",
@@ -116,13 +126,20 @@ def subscription_picker(subs):
                                 color="transparent",
                                 children=[
                                     form_label(sub.name, "text-body-2 font-weight-medium text-truncate"),
-                                    form_label(progress, "text-caption text-truncate"),
+                                    form_label(progress, "text-caption text-medium-emphasis text-truncate"),
                                 ],
                                 style="min-width:0",
+                                **{"class": "no-blur"},
+                            ),
+                            node(
+                                "VIcon",
+                                icon=f'{{{{ {selected} ? "mdi-check-circle" : "mdi-circle-outline" }}}}',
+                                size=16,
+                                **{"class": "ms-auto flex-shrink-0", "aria-hidden": True},
                             ),
                         ],
                         **{
-                            "class": "d-flex align-center ga-2 text-left px-2",
+                            "class": "no-blur d-flex align-center ga-2 text-left px-2",
                             "style": "position:absolute;inset:0",
                         },
                     )
@@ -144,12 +161,11 @@ def subscription_picker(subs):
             "VBtnToggle",
             model="subscriptions",
             multiple=True,
-            selectedClass="bg-primary",
             children=cards,
             **{
                 "role": "group",
                 "aria-label": "选择要管理的剧季",
-                "style": "display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,168px),1fr));"
+                "style": "display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,176px),1fr));"
                 "gap:8px;height:auto;overflow:visible",
             },
         ),
@@ -159,10 +175,10 @@ def subscription_picker(subs):
 
 def form(servers, roots, subs, errors):
     def field(kind, key, name, **props):
-        return node(kind, model=key, label=name, density="compact", variant="outlined", **props)
+        return node(kind, model=key, label=name, density="compact", **props)
 
     def toggle(key, name):
-        return field("VSwitch", key, name, color="primary", hideDetails=True)
+        return field("VSwitch", key, name)
 
     def grid(*children):
         return node(
@@ -171,15 +187,16 @@ def form(servers, roots, subs, errors):
 
     def section(name, icon, *children):
         return node(
-            "VSheet",
-            rounded="lg",
+            "VCard",
+            variant="flat",
+            color="transparent",
             border=True,
-            **{"class": "pa-3"},
+            **{"class": "no-blur pa-3 d-flex flex-column ga-2"},
             children=[
                 node(
                     "VSheet",
                     color="transparent",
-                    **{"class": "d-flex align-center ga-2 mb-3"},
+                    **{"class": "no-blur d-flex align-center ga-2 mb-1"},
                     children=[
                         node("VIcon", f"mdi-{icon}", size=18, color="primary"),
                         form_label(name, "text-subtitle-2 font-weight-bold"),
@@ -189,28 +206,53 @@ def form(servers, roots, subs, errors):
             ],
         )
 
-    def choice(key, name, options):
-        return node(
-            "VBtnToggle",
-            model=key,
-            mandatory=True,
-            density="comfortable",
-            variant="outlined",
-            selectedClass="bg-primary",
-            **{"role": "group", "aria-label": name, "class": "mb-2"},
-            children=[
-                node(
-                    "VBtn",
-                    caption,
-                    value=value,
-                    type="button",
-                    **{
-                        "aria-pressed": f"{{{{ {key} === {dumps(value)} }}}}",
-                    },
-                )
-                for caption, value in options
-            ],
-        )
+    enabled = node(
+        "VBtnToggle",
+        model="enabled",
+        mandatory=True,
+        density="comfortable",
+        variant="tonal",
+        color="primary",
+        border=True,
+        **{"role": "group", "aria-label": "插件状态"},
+        children=[
+            node(
+                "VBtn",
+                caption,
+                value=value,
+                type="button",
+                prependIcon=icon,
+                **{"aria-pressed": f"{{{{ enabled === {dumps(value)} }}}}"},
+            )
+            for caption, value, icon in [
+                ("停用插件", False, "mdi-pause-circle-outline"),
+                ("启用插件", True, "mdi-check-circle-outline"),
+            ]
+        ],
+    )
+    trigger_tabs = node(
+        "VTabs",
+        model="trigger_mode",
+        density="compact",
+        height=36,
+        **{"aria-label": "清理触发条件", "class": "mb-1"},
+        children=[
+            node(
+                "VTab",
+                "按存储使用率",
+                value="storage",
+                id="cleanup-trigger-storage",
+                **{"aria-controls": "cleanup-limit-storage"},
+            ),
+            node(
+                "VTab",
+                "按订阅在库集数",
+                value="episodes",
+                id="cleanup-trigger-episodes",
+                **{"aria-controls": "cleanup-limit-episodes"},
+            ),
+        ],
+    )
 
     volume_picker = field(
         "VSelect",
@@ -224,30 +266,48 @@ def form(servers, roots, subs, errors):
         noDataText="没有可选项",
     )
     limits = node(
-        "VSheet",
-        color="transparent",
+        "VWindow",
+        model="trigger_mode",
+        touch=False,
+        **{"class": "px-1 pt-2 mx-n1 mt-n2"},
         children=[
-            field(
-                "VTextField",
-                "threshold",
-                "存储使用率超过",
-                type="number",
-                min=1,
-                max=99,
-                suffix="%",
-                show="trigger_mode === 'storage'",
+            node(
+                "VWindowItem",
+                value="storage",
+                id="cleanup-limit-storage",
+                role="tabpanel",
+                **{"aria-labelledby": "cleanup-trigger-storage"},
+                children=[
+                    field(
+                        "VTextField",
+                        "threshold",
+                        "存储使用率超过",
+                        type="number",
+                        min=1,
+                        max=99,
+                        suffix="%",
+                    ),
+                ],
             ),
-            field(
-                "VTextField",
-                "episode_threshold",
-                "单个订阅在库超过",
-                type="number",
-                min=1,
-                max=99999,
-                suffix="集",
-                show="trigger_mode === 'episodes'",
-                hint="从订阅起始集算起，同一集的不同版本只计一次。",
-                persistentHint=True,
+            node(
+                "VWindowItem",
+                value="episodes",
+                id="cleanup-limit-episodes",
+                role="tabpanel",
+                **{"aria-labelledby": "cleanup-trigger-episodes"},
+                children=[
+                    field(
+                        "VTextField",
+                        "episode_threshold",
+                        "单个订阅在库超过",
+                        type="number",
+                        min=1,
+                        max=99999,
+                        suffix="集",
+                        hint="从订阅起始集算起，同一集的不同版本只计一次。",
+                        persistentHint=True,
+                    ),
+                ],
             ),
         ],
     )
@@ -256,10 +316,7 @@ def form(servers, roots, subs, errors):
         section(
             "运行方式",
             "power",
-            grid(
-                choice("enabled", "插件状态", [("停用插件", False), ("启用插件", True)]),
-                toggle("dry_run", "仅检查（保留订阅和文件）"),
-            ),
+            grid(enabled, toggle("dry_run", "仅检查（保留订阅和文件）")),
             alert(
                 "正式清理会移除符合规则的库内视频。其他插件可能联动处理下载原件和任务。",
                 "warning",
@@ -269,9 +326,7 @@ def form(servers, roots, subs, errors):
         section(
             "定时检查",
             "clock-outline",
-            choice(
-                "trigger_mode", "清理触发条件", [("按存储使用率", "storage"), ("按订阅在库集数", "episodes")]
-            ),
+            trigger_tabs,
             grid(field("VTextField", "cron", "检查时间（五段 Cron）", placeholder="0 * * * *"), limits),
         ),
         section(
@@ -327,8 +382,8 @@ def chip(text, icon, color="primary"):
         text,
         prependIcon=f"mdi-{icon}",
         size="small",
-        variant="flat",
-        style=f"background:rgba(var(--v-theme-{color}),.12);color:rgb(var(--v-theme-on-surface))",
+        color=color,
+        variant="tonal",
     )
 
 
@@ -371,12 +426,17 @@ def controls(config, state, plugin_id):
         "episodes": f"单个订阅在库超过 {config['episode_threshold']} 集时触发",
     }.get(trigger_mode, "清理条件无效")
     return node(
-        "VSheet",
-        rounded="lg",
+        "VCard",
+        variant="flat",
+        color="transparent",
         border=True,
-        **{"class": "pa-3"},
+        **{"class": "no-blur pa-3"},
         children=[
-            row_layout(activity, mode, label(condition, "text-caption text-medium-emphasis")),
+            row_layout(
+                node("span", role="status", children=[activity]),
+                mode,
+                label(condition, "text-caption text-medium-emphasis"),
+            ),
             node(
                 "div",
                 **{"class": "mt-2"},
@@ -399,6 +459,7 @@ def controls(config, state, plugin_id):
                             f"{endpoint}/run-once",
                             method="POST",
                             params={"preview": True},
+                            color="info",
                             variant="tonal",
                             title="检查所选媒体库，保留订阅和文件",
                             disabled=busy,
@@ -412,6 +473,20 @@ def controls(config, state, plugin_id):
                         ),
                     )
                 ],
+            ),
+            *(
+                [
+                    node(
+                        "VProgressLinear",
+                        indeterminate=True,
+                        rounded=True,
+                        color="primary",
+                        height=4,
+                        **{"class": "mt-3", "aria-label": "清理任务进度"},
+                    ),
+                ]
+                if busy
+                else []
             ),
             *([alert(state["error"], "error")] if state["error"] else []),
         ],
@@ -493,10 +568,9 @@ def outcome(report):
 def panel(heading, content):
     return node(
         "VExpansionPanel",
-        elevation=0,
         children=[
-            node("VExpansionPanelTitle", children=[heading], **{"class": "py-2", "style": "min-height:48px"}),
-            node("VExpansionPanelText", children=content, eager=False),
+            node("VExpansionPanelTitle", children=[heading], **{"class": "py-2"}),
+            node("VExpansionPanelText", children=content),
         ],
     )
 
@@ -506,7 +580,7 @@ def panels(children):
         "VExpansionPanels",
         children=children,
         variant="accordion",
-        style="border:1px solid rgba(var(--v-border-color),var(--v-border-opacity));border-radius:8px",
+        **{"class": "border rounded-lg"},
     )
 
 
@@ -533,8 +607,9 @@ def metric(name, value, icon):
     return node(
         "VCard",
         variant="flat",
-        style="background:rgba(var(--v-theme-primary),.08)",
-        **{"class": "pa-2"},
+        color="transparent",
+        border=True,
+        **{"class": "no-blur pa-2"},
         children=[
             row_layout(
                 node("VIcon", f"mdi-{icon}", size=18, color="primary"),

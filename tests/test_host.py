@@ -35,6 +35,15 @@ def test_loader(ui_nodes):
         ("停用插件", False),
         ("启用插件", True),
     ]
+    tabs, window = [item for item in settings if item["props"].get("model") == "trigger_mode"]
+    assert (tabs["component"], window["component"]) == ("VTabs", "VWindow")
+    for tab, panel, mode, field in zip(
+        tabs["content"], window["content"], ("storage", "episodes"), ("threshold", "episode_threshold"), strict=True
+    ):
+        assert tab["props"]["value"] == panel["props"]["value"] == mode
+        assert tab["props"]["aria-controls"] == panel["props"]["id"]
+        assert panel["props"]["aria-labelledby"] == tab["props"]["id"]
+        assert panel["content"][0]["props"]["model"] == field
     assert any(item["text"] == "暂无可管理的在订剧季。" for item in settings)
     assert plugin.get_service() == []
     assert {route["path"] for route in plugin.get_api()} == {"/run-once", "/run-status"}
