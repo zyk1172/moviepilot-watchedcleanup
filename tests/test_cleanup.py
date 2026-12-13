@@ -497,6 +497,44 @@ def test_notification_and_delayed_check(setup, monkeypatch):
     assert setup.log.read("history", [])[0]["disks"][0]["later"] == 16
 
 
+@pytest.mark.parametrize("case", ["delayed", "legacy-reload", "changed-start"])
+def test_failed_progress_rechecks_only_the_matching_subscription(setup, monkeypatch, case):
+    removed = setup.add(1)
+    keep = setup.add(2, watched=False)
+    refresh = Mock(side_effect=[Blocked("MP 暂时无法获取剧集元数据"), None])
+    monkeypatch.setattr(MoviePilot, "refresh", refresh)
+    schedule = Mock(return_value=True)
+    plugin = WatchedCleanup()
+    plugin.systemconfig = setup.system
+    monkeypatch.setattr(plugin, "get_data_path", lambda: setup.log.path)
+    monkeypatch.setattr(plugin, "_schedule", schedule)
+    plugin.init_plugin(setup.config)
+
+    report = plugin.check()
+    assert report["removed"] == 1 and setup.get().start_episode == 2
+    assert engine.progress_failures(report)
+    assert schedule.call_args.kwargs == {"report_id": report["id"]}
+    if case == "legacy-reload":
+        report["rows"][0].pop("progress_error")
+        setup.log.write("history", [report])
+        schedule.reset_mock()
+        plugin.init_plugin(setup.config)
+        assert schedule.call_args.kwargs == {"report_id": report["id"], "measure_space": False}
+    elif case == "changed-start":
+        SubscribeOper().update(setup.sid, {"start_episode": 3})
+
+    schedule.call_args.args[1](**schedule.call_args.kwargs)
+    (stored,) = setup.log.read("history", [])
+    if case == "changed-start":
+        assert refresh.call_count == 1
+        assert engine.progress_failures(stored)
+    else:
+        assert refresh.call_count == 2 and refresh.call_args.args[0].start_episode == 2
+        assert stored["rows"][0]["progress_refreshed"]
+        assert not stored["errors"] and not engine.progress_failures(stored)
+    assert keep.exists() and not removed.exists() and (setup.download / removed.name).exists()
+
+
 def test_unmounted_and_same_disk(setup):
     paths = [str(setup.library), str(setup.download), str(setup.tmp / "absent")]
     mounts, failed = storage.volumes(paths)

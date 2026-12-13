@@ -178,6 +178,11 @@ class MoviePilot:
             raise Blocked("起始集未提交，请核对订阅状态和归属")
 
     def refresh(self, sub):
-        info = self.chain.refresh_subscribe_progress(sub)
+        info = self.chain.refresh_subscribe_progress(sub, scene="watchedcleanup")
         if not info.get("updated") and info.get("reason") != "unchanged":
-            raise Blocked("MP 暂时无法重算缺集，请稍后检查")
+            messages = {
+                "recognize_failed": "MP 暂时无法获取剧集元数据",
+                "media_query_failed": "MP 暂时无法查询媒体库中的剧集",
+                "resolve_missing_failed": "MP 暂时无法核对缺集",
+            }
+            raise Blocked(messages.get(info.get("reason"), "MP 暂时无法重算缺集"))
