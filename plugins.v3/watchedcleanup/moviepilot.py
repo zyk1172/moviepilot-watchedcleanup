@@ -1,12 +1,19 @@
 """MoviePilot V3 接入。只读整理历史，订阅变更复用宿主事务与事件。"""
 
+from asyncio import run_coroutine_threadsafe
 from pathlib import Path, PurePosixPath
 
+from app.application.mediaserver import MediaServerQueryError
+from app.application.subscription.contract import build_subscribe_meta
+from app.application.subscription.priority import prepare_subscribe_progress_fields
+from app.chain.media import MediaChain
 from app.chain.subscribe import SubscribeChain
 from app.chain.subscribe.completion import SubscriptionActor
+from app.chain.subscribe.identity import subscribe_recognize_kwargs
 from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.subscribe import SubscribeOper
 from app.db.oper.transferhistory import TransferHistoryOper
+from app.runtime.loop import main_loop_registry
 from app.schemas.query import QueryPageRequest, TransferHistoryFilter
 from app.schemas.types import MediaType, SystemConfigKey
 from app.sdk.config import settings
@@ -178,6 +185,11 @@ class MoviePilot:
             raise Blocked("起始集未提交，请核对订阅状态和归属")
 
     def refresh(self, sub):
+        """在宿主事件循环可用时，使用与网页版一致的媒体识别入口。"""
+        loop = main_loop_registry.current
+        if loop is not None and loop.is_running():
+            self.refresh_from_media(sub, loop)
+            return
         info = self.chain.refresh_subscribe_progress(sub, scene="watchedcleanup")
         if not info.get("updated") and info.get("reason") != "unchanged":
             messages = {
@@ -186,3 +198,57 @@ class MoviePilot:
                 "resolve_missing_failed": "MP 暂时无法核对缺集",
             }
             raise Blocked(messages.get(info.get("reason"), "MP 暂时无法重算缺集"))
+
+    def refresh_from_media(self, sub, loop):
+        """复用 MP 的缺集判断，只向仍匹配的订阅写回缺集数。"""
+        meta = build_subscribe_meta(sub)
+        identity = subscribe_recognize_kwargs(sub)
+        lookup = MediaChain().async_recognize_media(
+            mtype=meta.type, episode_group=sub.episode_group, **identity
+        )
+        try:
+            future = run_coroutine_threadsafe(lookup, loop)
+        except RuntimeError:
+            lookup.close()
+            raise Blocked("MP 的媒体识别服务尚未就绪") from None
+        try:
+            media = future.result(timeout=45)
+        except TimeoutError:
+            future.cancel()
+            raise Blocked("MP 获取剧集元数据超时") from None
+        if (
+            not media
+            or media.type != meta.type
+            or str(media.media_source) != str(identity["media_source"])
+            or str(media.media_id) != str(identity["media_id"])
+            or (media.episode_group or "") != (sub.episode_group or "")
+        ):
+            raise Blocked("MP 暂时无法获取匹配的剧集元数据")
+        try:
+            exists, missing = self.chain.resolve_subscribe_missing(subscribe=sub, meta=meta, mediainfo=media)
+        except MediaServerQueryError:
+            raise Blocked("MP 暂时无法查询媒体库中的剧集") from None
+        if not exists and not missing:
+            raise Blocked("MP 暂时无法核对缺集")
+        fields = prepare_subscribe_progress_fields(subscribe=sub, no_exists=missing)
+        lack = fields["lack_episode"]
+        if lack == sub.lack_episode:
+            return
+
+        def rebase(current):
+            if (
+                not eligible(current)
+                or snapshot(current) != snapshot(sub)
+                or current.note != sub.note
+                or current.lack_episode != sub.lack_episode
+            ):
+                raise Blocked("订阅或下载进度已经变化，请稍后复核")
+            return {"lack_episode": lack}
+
+        actor = SubscriptionActor(
+            name=sub.username or "", owner_identity=sub.owner_identity, is_superuser=False
+        )
+        with self.chain.sync_subscription_mutation_scope() as mutation:
+            change = mutation.update(sub.id, {"lack_episode": lack}, actor, scene="progress", rebase=rebase)
+        if not change or change.snapshot.lack_episode != lack:
+            raise Blocked("MP 未能保存缺集数")
