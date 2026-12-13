@@ -192,9 +192,9 @@ def form(servers, roots, subs, errors):
                 ),
             ],
         ),
-        toggle("dry_run", "仅预演（不改订阅、不删文件）"),
+        toggle("dry_run", "仅检查（保留订阅和文件）"),
         alert(
-            "关闭预演后，超线卷上符合条件的连续已看集将全部移除。其他插件可能联动处理原件和下载任务。",
+            "关闭「仅检查」后，超线卷上符合条件的连续已看集将全部移除。其他插件可能联动处理原件和下载任务。",
             "warning",
         ),
         *[alert(message, "error") for message in errors],
@@ -221,15 +221,15 @@ def form(servers, roots, subs, errors):
         ),
         heading("在订剧集"),
         *subscription_picker(subs),
-        grid(toggle("notify", "发送清理结果通知"), toggle("once", "保存后立即预演一次")),
-        form_label("立即预演会忽略使用率阈值，结果请在插件详情页查看。", "text-caption text-medium-emphasis"),
+        grid(toggle("notify", "发送清理结果通知"), toggle("once", "保存后检查可清理文件")),
+        form_label("保存后会检查所有选定卷，结果可在插件详情页查看。", "text-caption text-medium-emphasis"),
     ]
     return [node("VForm", children=items)], dict(DEFAULTS)
 
 
 def summary(report):
     if report["preview"]:
-        return f"预演 · 可清理 {report['planned']} 集 · 文件合计 {size(report['estimate'])}"
+        return f"检查 · 可清理 {report['planned']} 集 · 文件合计 {size(report['estimate'])}"
     return f"执行 · 已移除 {report['removed']} 集 · 文件合计 {size(report['bytes'])}"
 
 
@@ -271,7 +271,7 @@ def controls(config, state, plugin_id):
     preview = config.get("dry_run") is not False
     busy = state["queued"] or state["running"]
     endpoint = f"plugin/{plugin_id}"
-    mode = chip("仅预演", "flask-outline") if preview else chip("正式清理", "broom", "warning")
+    mode = chip("仅检查", "file-search-outline") if preview else chip("正式清理", "broom", "warning")
     activity = (
         chip("执行中", "progress-clock")
         if state["running"]
@@ -304,8 +304,8 @@ def controls(config, state, plugin_id):
                             disabled=busy or not enabled,
                         ),
                         action_button(
-                            "立即预演",
-                            "flask-outline",
+                            "检查可清理文件",
+                            "file-search-outline",
                             f"{endpoint}/run-once",
                             method="POST",
                             params={"preview": True},
@@ -317,7 +317,7 @@ def controls(config, state, plugin_id):
                 ],
             ),
             label(
-                "手动执行沿用已保存的阈值和预演设置。立即预演可检查所有选定卷。",
+                "手动执行沿用阈值和「仅检查」设置。「检查可清理文件」会扫描所有选定卷。",
                 "text-caption text-medium-emphasis mt-2",
             ),
             *([alert(state["error"], "error")] if state["error"] else []),
@@ -357,7 +357,7 @@ def outcome(report):
     if report["disks"] and not report["rows"] and not any(disk["over"] for disk in report["disks"]):
         return chip("未达阈值", "gauge-empty", "secondary")
     if report["preview"]:
-        return chip("预演完成", "flask-outline")
+        return chip("检查完成", "file-search-outline")
     if report["removed"]:
         return chip("清理完成", "check-circle-outline", "success")
     return chip("无文件移除", "information-outline", "secondary")
@@ -415,9 +415,9 @@ def metric(name, value, icon):
 def episode_row(item, preview):
     first, last = item["first"], item["last"]
     episode = f"E{first:02}" if first == last else f"E{first:02}–E{last:02}"
-    status = "预演" if preview else item["status"]
+    status = "符合清理条件" if preview else item["status"]
     icon, color = {
-        "预演": ("flask-outline", "primary"),
+        "符合清理条件": ("file-search-outline", "primary"),
         "已移除": ("check-circle-outline", "success"),
         "文件已不存在": ("file-remove-outline", "secondary"),
         "等待重新核验": ("alert-circle-outline", "warning"),
@@ -443,7 +443,7 @@ def series_panel(report, row):
     if row["error"]:
         status = chip("有异常", "alert-circle-outline", "warning")
     elif preview and files:
-        status = chip(f"可清理 {sum(f['last'] - f['first'] + 1 for f in files)} 集", "flask-outline")
+        status = chip(f"可清理 {sum(f['last'] - f['first'] + 1 for f in files)} 集", "file-search-outline")
     elif finished:
         status = chip(f"移除 {finished} 集", "check-circle-outline", "success")
     elif files and all(f["status"] == "文件已不存在" for f in files):
@@ -479,7 +479,7 @@ def report_details(report):
 def report_caption(report):
     trigger = {"manual": "手动", "scheduled": "定时"}.get(report.get("trigger"))
     return " · ".join(
-        part for part in (report["time"], trigger, "预演" if report["preview"] else "执行") if part
+        part for part in (report["time"], trigger, "检查" if report["preview"] else "清理") if part
     )
 
 
@@ -499,7 +499,7 @@ def page(config, volumes, subs, history, errors, state, plugin_id):
             ]
         )
     else:
-        content.append(alert("暂无执行记录，可手动执行或立即预演。"))
+        content.append(alert("暂无记录。可以先检查可清理文件。"))
 
     if volumes:
         content.extend([title("存储使用率"), card_grid([overview_disk(disk) for disk in volumes], 230)])

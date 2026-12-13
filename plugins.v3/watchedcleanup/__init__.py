@@ -28,7 +28,7 @@ class WatchedCleanup(_PluginBase):
     plugin_name = "已看剧集清理"
     plugin_desc = "按磁盘使用率和 Plex 已看状态推进订阅起始集，清理媒体库中的连续已看剧集。"
     plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"
@@ -60,8 +60,8 @@ class WatchedCleanup(_PluginBase):
         if self._config.get("once") is True:
             self._config["once"] = False
             self.update_config(self._config)
-            if not self._schedule("preview", self.preview_once, "已看剧集清理 · 预演", 3):
-                self._problem = "预演任务未能注册，请在调度服务就绪后重试"
+            if not self._schedule("preview", self.preview_once, "已看剧集清理 · 检查可清理文件", 3):
+                self._problem = "检查任务未能注册，请在调度服务就绪后重试"
 
     def _schedule(self, job, func, name, delay, **kwargs):
         try:
@@ -88,7 +88,7 @@ class WatchedCleanup(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "dependencies": admin,
-                "summary": "手动执行一次清理或预演",
+                "summary": "手动清理或检查可清理文件",
             },
             {
                 "path": "/run-status",
@@ -112,7 +112,7 @@ class WatchedCleanup(_PluginBase):
             self._run_error = ""
             is_preview = preview or self._config.get("dry_run") is not False
 
-        name = "预演" if is_preview else "手动执行"
+        name = "检查可清理文件" if is_preview else "手动清理"
         if not self._schedule(
             f"manual-{ticket}", self._run, f"已看剧集清理 · {name}", 0, manual=preview, ticket=ticket
         ):

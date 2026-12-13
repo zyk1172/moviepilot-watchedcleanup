@@ -41,7 +41,7 @@ class Journal:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise Blocked("已有清理或预演正在运行") from exc
+                raise Blocked("已有清理或检查任务正在运行") from exc
             yield
 
     def read(self, key, default):
