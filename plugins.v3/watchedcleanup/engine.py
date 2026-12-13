@@ -13,6 +13,8 @@ from pathlib import Path
 from .evidence import Record, current_record, digest, eligible, folder, match_group, selection
 from .storage import Blocked, directory, disk_rows, inspect_file, measure, volumes
 
+PROGRESS_FAILURE = "订阅进度刷新失败 "
+
 
 def reason(error):
     if isinstance(error, Blocked):
@@ -25,6 +27,19 @@ def reason(error):
 
 def now():
     return datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def progress_failures(report):
+    """定位待复核的订阅，旧报告只有唯一一条已提交的订阅时才可恢复。"""
+    if report["preview"]:
+        return []
+    committed = [row for row in report["rows"] if row.get("committed")]
+    pending = [(row, row["progress_error"]) for row in committed if row.get("progress_error")]
+    if not pending and len(committed) == 1:
+        legacy = [message for message in report["errors"] if message.startswith(PROGRESS_FAILURE)]
+        if len(legacy) == 1:
+            pending.append((committed[0], legacy[0]))
+    return pending
 
 
 class Journal:
@@ -420,7 +435,8 @@ class Cleanup:
             try:
                 self.host.refresh(self.current(updated, plan["new"]))
             except Exception as exc:
-                self.report["errors"].append("订阅进度刷新失败 " + reason(exc))
+                row["progress_error"] = PROGRESS_FAILURE + reason(exc)
+                self.report["errors"].append(row["progress_error"])
 
     def already_absent(self, task, path):
         if task["root"] not in self.mounts or list(measure(task["root"]).identity) != task["mount"]:

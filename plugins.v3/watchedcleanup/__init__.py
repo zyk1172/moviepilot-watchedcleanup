@@ -17,7 +17,17 @@ from fastapi import Body, Depends, HTTPException
 from pydantic import StrictBool
 
 from . import views
-from .engine import Cleanup, Journal, cleanup_condition, reason, remeasure
+from .engine import (
+    PROGRESS_FAILURE,
+    Cleanup,
+    Journal,
+    cleanup_condition,
+    now,
+    progress_failures,
+    reason,
+    remeasure,
+)
+from .evidence import selection
 from .moviepilot import MoviePilot
 from .storage import disk_rows, volumes
 
@@ -28,7 +38,7 @@ class WatchedCleanup(_PluginBase):
     plugin_name = "已看剧集清理"
     plugin_desc = "按磁盘使用率和 Plex 已看状态推进订阅起始集，清理媒体库中的连续已看剧集。"
     plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"
@@ -62,6 +72,21 @@ class WatchedCleanup(_PluginBase):
             self.update_config(self._config)
             if not self._schedule("preview", self.preview_once, "已看剧集清理 · 检查可清理文件", 3):
                 self._problem = "检查任务未能注册，请在调度服务就绪后重试"
+        if self.get_state() and self._config.get("dry_run") is False:
+            try:
+                history = Journal(self.get_data_path()).read("history", [])
+                pending = next((report for report in history if progress_failures(report)), None)
+                if pending:
+                    self._schedule(
+                        "progress-" + pending["id"],
+                        self.recheck,
+                        "已看剧集清理 · 复核订阅进度",
+                        10,
+                        report_id=pending["id"],
+                        measure_space=False,
+                    )
+            except Exception as exc:
+                logger.warning(f"已看剧集清理读取待复核记录失败 {reason(exc)}")
 
     def _schedule(self, job, func, name, delay, **kwargs):
         try:
@@ -195,7 +220,7 @@ class WatchedCleanup(_PluginBase):
         errors = report["errors"] + [row["error"] for row in report["rows"] if row["error"]]
         logger.info(f"已看剧集清理 {views.summary(report)} · {len(errors)} 项异常")
         if not report["preview"] and (report["removed"] or errors):
-            if report["removed"]:
+            if report["removed"] or progress_failures(report):
                 self._schedule(
                     "space-" + report["id"],
                     self.recheck,
@@ -219,21 +244,54 @@ class WatchedCleanup(_PluginBase):
                     logger.warning(f"清理结果通知发送失败 {reason(exc)}")
         return report
 
-    def recheck(self, report_id):
-        """外部插件可能稍后释放原件，只复测，不发起第二次清理。"""
+    def recheck(self, report_id, measure_space=True):
+        """空间复测和订阅缺集复核共用报告锁。"""
         if not self.get_state():
             return
         try:
+            config = self._config
             log = Journal(self.get_data_path())
             with log.exclusive():
                 history = log.read("history", [])
                 for report in history:
                     if report["id"] == report_id:
-                        remeasure(report["disks"], "later")
+                        if measure_space and report["removed"]:
+                            remeasure(report["disks"], "later")
+                        if config.get("dry_run") is False:
+                            self._retry_progress(report, config)
                         log.write("history", history)
                         break
         except Exception as exc:
-            logger.warning(f"已看剧集清理空间复测失败 {reason(exc)}")
+            logger.warning(f"已看剧集清理结果复核失败 {reason(exc)}")
+
+    def _retry_progress(self, report, config):
+        pending = progress_failures(report)
+        if not pending:
+            return
+        host = MoviePilot(self.systemconfig)
+        configured = set(config.get("subscriptions") or [])
+        current = {selection(sub): sub for sub in host.subscriptions()}
+        for row, previous in pending:
+            if not self.get_state() or self._config is not config:
+                return
+            sub = current.get(row["key"])
+            if not sub or row["key"] not in configured or (sub.start_episode or 1) != row["new"]:
+                continue
+            try:
+                host.refresh(sub)
+            except Exception as exc:
+                failure = PROGRESS_FAILURE + reason(exc)
+                row["progress_error"] = failure
+                if previous in report["errors"]:
+                    report["errors"].remove(previous)
+                report["errors"].append(failure)
+                logger.warning(f"已看剧集清理 {sub.name} {failure}")
+            else:
+                if previous in report["errors"]:
+                    report["errors"].remove(previous)
+                row.pop("progress_error", None)
+                row["progress_refreshed"] = now()
+                logger.info(f"已看剧集清理 {sub.name} 订阅进度已复核")
 
     def get_form(self):
         errors, servers, roots, subs = [], [], [], []
