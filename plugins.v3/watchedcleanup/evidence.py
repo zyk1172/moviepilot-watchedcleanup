@@ -247,14 +247,17 @@ class PlexEvidence:
             self.base.library.sectionByID(section).update(path=folder)
 
 
-def match_group(sub, first, entries, owners, records, rules):
+def match_group(sub, first, entries, owners, records, rules, roots):
     """一文件多集须由 MP、Plex 同时证明覆盖集合，不能拆分。"""
     episode = entries.get(first, [])
     if len(episode) != 1 or not episode[0]["watched"]:
         raise Blocked(f"第 {first} 集未看完、播放中、缺失或版本不唯一")
     dest = translate(episode[0]["path"], rules)
+    candidates = records.get(dest, [])
+    if not candidates and not any(Path(dest).is_relative_to(root) for root in roots):
+        raise Blocked(f"第 {first} 集的 Plex 文件路径不在所选媒体库，请核对路径映射。映射后的路径为 {dest}")
     try:
-        record = current_record(records.get(dest, []))
+        record = current_record(candidates)
     except Blocked as exc:
         raise Blocked(f"第 {first} 集：{exc}") from exc
     if record.first != first:
