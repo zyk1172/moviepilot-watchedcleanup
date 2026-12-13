@@ -121,10 +121,24 @@ class MoviePilot:
             or []
             if task.downloader == downloader and (task.hash or "").lower() == download_hash
         ]
-        if len(matches) != 1 or not matches[0].save_path:
-            raise Blocked("无法确认下载器中的种子及保存路径")
-        save_path = absolute(str(matches[0].save_path))
-        files = self.chain.torrent_files(download_hash, downloader=downloader)
+        if not matches:
+            matches = [
+                task
+                for task in self.chain.list_torrents(
+                    hashs=[download_hash], downloader=None, include_all_tags=True
+                )
+                or []
+                if task.downloader and (task.hash or "").lower() == download_hash
+            ]
+        if not matches:
+            raise Blocked(f"原下载器「{downloader}」及已启用下载器均未返回该种子任务")
+        if len(matches) != 1:
+            raise Blocked("找到多项相同哈希的种子任务，无法唯一核对文件清单")
+        (task,) = matches
+        if not task.save_path:
+            raise Blocked(f"下载器「{task.downloader}」未返回该任务的保存路径")
+        save_path = absolute(str(task.save_path))
+        files = self.chain.torrent_files(download_hash, downloader=task.downloader)
         if not files:
             raise Blocked("无法读取完整的种子文件清单")
         extensions = VIDEO | {extension.lower() for extension in settings.RMT_MEDIAEXT}

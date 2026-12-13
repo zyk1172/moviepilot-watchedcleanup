@@ -214,7 +214,7 @@ class Cleanup:
         tasks = []
         while not sub.total_episode or first <= sub.total_episode:
             try:
-                record, group = match_group(sub, first, entries, owners, records, self.plex.rules)
+                record, group = match_group(sub, first, entries, owners, records, self.plex.rules, self.roots)
                 stamp, links, volume = inspect_file(record, self.mounts, self.downloads)
                 self.host.check_record(sub, record)
             except (Blocked, OSError) as exc:
@@ -370,7 +370,7 @@ class Cleanup:
             for task in plan["tasks"]:
                 record = Record(**task["record"])
                 _, group = match_group(
-                    sub, record.first, entries, owners, {record.dest: [record]}, self.plex.rules
+                    sub, record.first, entries, owners, {record.dest: [record]}, self.plex.rules, self.roots
                 )
                 if group != task["group"]:
                     raise Blocked("清理前 Plex 分集信息已改变")

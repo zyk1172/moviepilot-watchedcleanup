@@ -322,6 +322,9 @@ def test_fail_closed(setup, case):
     assert "private information" not in json.dumps(report)
     assert path.exists() or case == "missing"
     assert (setup.download / path.name).exists()
+    if case == "mapping":
+        assert "Plex 文件路径不在所选媒体库" in report["rows"][0]["note"]
+        assert f"/unrelated/{path.name}" in report["rows"][0]["note"]
 
 
 def test_concurrent_edit(setup, monkeypatch):
@@ -920,12 +923,59 @@ def test_download_history_recovers_torrent_membership_when_transfer_hash_is_miss
     assert target.exists() and setup.get().start_episode == 1
 
 
-def test_unavailable_downloader_retains_torrent(setup, monkeypatch):
+@pytest.mark.parametrize(
+    ("inventory", "reason"),
+    [
+        ("missing-task", "原下载器「test-downloader」及已启用下载器均未返回该种子任务"),
+        ("missing-path", "下载器「test-downloader」未返回该任务的保存路径"),
+        ("missing-files", "无法读取完整的种子文件清单"),
+    ],
+)
+def test_unavailable_downloader_retains_torrent(setup, monkeypatch, inventory, reason):
     target = setup.add(1, torrent="pack-a")
     torrent_manifest(setup, monkeypatch, {"pack-a": []})
+    if inventory != "missing-files":
+        tasks = (
+            []
+            if inventory == "missing-task"
+            else [NS(downloader="test-downloader", hash="pack-a", save_path=None)]
+        )
+        monkeypatch.setattr(setup.host.chain, "list_torrents", lambda **kwargs: tasks)
     report = setup.run()
     assert report["removed"] == 0 and report["rows"][0]["retained_torrent"]
+    assert reason in report["rows"][0]["note"]
     assert target.exists() and setup.get().start_episode == 1
+
+
+@pytest.mark.parametrize("case", ["verified", "unwatched", "different-path", "ambiguous"])
+def test_migrated_torrent_requires_unique_hash_and_complete_local_manifest(setup, monkeypatch, case):
+    first = setup.add(1, torrent="pack-a")
+    second = setup.add(2, torrent="pack-a", watched=case != "unwatched")
+    matches = [NS(downloader="new-downloader", hash="PACK-A", save_path=str(setup.managed_download))]
+    if case == "different-path":
+        matches[0].save_path = str(setup.download)
+    if case == "ambiguous":
+        matches.append(NS(downloader="other-downloader", hash="pack-a", save_path=str(setup.managed_download)))
+
+    def list_torrents(*, hashs, downloader, include_all_tags):
+        assert hashs == ["pack-a"] and include_all_tags
+        return [] if downloader == "test-downloader" else matches
+
+    def files(key, *, downloader):
+        assert key == "pack-a" and downloader == "new-downloader"
+        return [NS(name=first.name), NS(name=second.name)]
+
+    monkeypatch.setattr(setup.host.chain, "list_torrents", list_torrents)
+    monkeypatch.setattr(setup.host.chain, "torrent_files", files)
+    report = setup.run()
+
+    if case == "verified":
+        assert report["removed"] == 2 and setup.get().start_episode == 3
+        assert not first.exists() and not second.exists()
+    else:
+        assert report["removed"] == 0 and report["rows"][0]["retained_torrent"]
+        assert first.exists() and second.exists() and setup.get().start_episode == 1
+    assert (setup.managed_download / first.name).exists() and (setup.managed_download / second.name).exists()
 
 
 def test_torrent_inventory_change_blocks_before_subscription_advance(setup, monkeypatch):
