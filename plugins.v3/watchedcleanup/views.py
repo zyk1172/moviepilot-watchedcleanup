@@ -227,37 +227,6 @@ def form(servers, roots, subs, errors):
     return [node("VForm", children=items)], dict(DEFAULTS)
 
 
-def disks(rows):
-    result = []
-    for disk in rows:
-        color = "warning" if disk["over"] else "primary"
-        result.extend(
-            [
-                node(
-                    "div",
-                    children=[
-                        label(" · ".join(disk["roots"]), "font-weight-medium"),
-                        node("VChip", f"{disk['percent']:.2f}%", size="small", color=color),
-                    ],
-                    **{"class": "d-flex align-center justify-space-between ga-2 mt-3"},
-                ),
-                node(
-                    "VProgressLinear",
-                    modelValue=disk["percent"],
-                    height=8,
-                    rounded=True,
-                    color=color,
-                    **{"class": "my-2"},
-                ),
-                label(
-                    f"已用 {size(disk['total'] - disk['free'])}   /   {size(disk['total'])}　可用 {size(disk['free'])}",
-                    "text-caption text-medium-emphasis",
-                ),
-            ]
-        )
-    return result
-
-
 def summary(report):
     if report["preview"]:
         return f"预演 · 可清理 {report['planned']} 集 · 文件合计 {size(report['estimate'])}"
@@ -275,97 +244,328 @@ def delta_text(report):
     return messages
 
 
-def details(report):
+def chip(text, icon, color="primary"):
+    return node("VChip", text, prependIcon=f"mdi-{icon}", color=color, size="small", variant="tonal")
+
+
+def row_layout(*children):
+    return node("div", children=children, **{"class": "d-flex flex-wrap align-center ga-2"})
+
+
+def card_grid(children, width=165):
+    return node(
+        "div",
+        children=children,
+        style=f"display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,{width}px),1fr));gap:8px",
+    )
+
+
+def action_button(text, icon, api, *, method="GET", params=None, **props):
+    button = node("VBtn", text, prependIcon=f"mdi-{icon}", size="small", **props)
+    button["events"] = {"click": {"api": api, "method": method, "params": params or {}}}
+    return button
+
+
+def controls(config, state, plugin_id):
+    enabled = config.get("enabled") is True
+    preview = config.get("dry_run") is not False
+    busy = state["queued"] or state["running"]
+    endpoint = f"plugin/{plugin_id}"
+    mode = chip("仅预演", "flask-outline") if preview else chip("正式清理", "broom", "warning")
+    activity = (
+        chip("执行中", "progress-clock")
+        if state["running"]
+        else chip("已提交", "clock-outline")
+        if state["queued"]
+        else chip("插件已停用", "pause-circle-outline", "secondary")
+        if not enabled
+        else chip("已启用", "check-circle-outline", "success")
+    )
+    return node(
+        "VCard",
+        variant="outlined",
+        style="border-color:rgba(var(--v-border-color),var(--v-border-opacity))",
+        **{"class": "pa-3 mb-3"},
+        children=[
+            row_layout(activity, mode, label(f"使用率超过 {config['threshold']}% 时清理")),
+            node(
+                "div",
+                **{"class": "mt-2"},
+                children=[
+                    row_layout(
+                        action_button(
+                            "手动执行",
+                            "play",
+                            f"{endpoint}/run-once",
+                            method="POST",
+                            params={"preview": False},
+                            color="primary",
+                            variant="flat",
+                            disabled=busy or not enabled,
+                        ),
+                        action_button(
+                            "立即预演",
+                            "flask-outline",
+                            f"{endpoint}/run-once",
+                            method="POST",
+                            params={"preview": True},
+                            variant="tonal",
+                            disabled=busy,
+                        ),
+                        action_button("刷新结果", "refresh", f"{endpoint}/run-status", variant="text"),
+                    )
+                ],
+            ),
+            label(
+                "手动执行沿用已保存的阈值和预演设置。立即预演可检查所有选定卷。",
+                "text-caption text-medium-emphasis mt-2",
+            ),
+            *([alert(state["error"], "error")] if state["error"] else []),
+        ],
+    )
+
+
+def overview_disk(disk):
+    color = "warning" if disk["over"] else "primary"
+    return node(
+        "VCard",
+        variant="outlined",
+        style="border-color:rgba(var(--v-border-color),var(--v-border-opacity))",
+        **{"class": "pa-3"},
+        children=[
+            row_layout(
+                chip(f"{disk['percent']:.2f}%", "harddisk", color),
+                label(f"可用 {size(disk['free'])} / {size(disk['total'])}", "text-caption"),
+            ),
+            node(
+                "VProgressLinear",
+                modelValue=disk["percent"],
+                height=5,
+                rounded=True,
+                color=color,
+                **{"class": "my-2"},
+            ),
+            label(" · ".join(disk["roots"]), "text-caption text-medium-emphasis"),
+        ],
+    )
+
+
+def outcome(report):
+    count = len(report["errors"]) + sum(bool(row["error"]) for row in report["rows"])
+    if count:
+        return chip(f"{count} 项异常", "alert-circle-outline", "warning")
+    if report["disks"] and not report["rows"] and not any(disk["over"] for disk in report["disks"]):
+        return chip("未达阈值", "gauge-empty", "secondary")
+    if report["preview"]:
+        return chip("预演完成", "flask-outline")
+    if report["removed"]:
+        return chip("清理完成", "check-circle-outline", "success")
+    return chip("无文件移除", "information-outline", "secondary")
+
+
+def panel(heading, content):
+    return node(
+        "VExpansionPanel",
+        children=[
+            node("VExpansionPanelTitle", children=[heading], **{"class": "py-2", "style": "min-height:48px"}),
+            node("VExpansionPanelText", children=content, eager=False),
+        ],
+    )
+
+
+def panels(children):
+    return node("VExpansionPanels", children=children, variant="accordion")
+
+
+def counts(report):
+    delta = [disk.get("later", disk.get("delta")) for disk in report["disks"]]
+    samples = [value for value in delta if value is not None]
+    episodes = report["planned"] if report["preview"] else report["removed"]
+    total = report["estimate"] if report["preview"] else report["bytes"]
+    return card_grid(
+        [
+            metric("可清理剧集" if report["preview"] else "已移除剧集", f"{episodes} 集", "television-play"),
+            metric("文件容量", size(total), "file-video-outline"),
+            metric("可用空间变化", signed_size(sum(samples)) if samples else "—", "harddisk"),
+        ],
+        102,
+    )
+
+
+def signed_size(value):
+    return ("+" if value > 0 else "") + size(value)
+
+
+def metric(name, value, icon):
+    return node(
+        "VCard",
+        variant="flat",
+        style="background:rgba(var(--v-theme-primary),.08)",
+        **{"class": "pa-2"},
+        children=[
+            row_layout(
+                node("VIcon", f"mdi-{icon}", size=18, color="primary"),
+                label(value, "text-subtitle-1 font-weight-bold"),
+            ),
+            label(name, "text-caption text-medium-emphasis"),
+        ],
+    )
+
+
+def episode_row(item, preview):
+    first, last = item["first"], item["last"]
+    episode = f"E{first:02}" if first == last else f"E{first:02}–E{last:02}"
+    status = "预演" if preview else item["status"]
+    icon, color = {
+        "预演": ("flask-outline", "primary"),
+        "已移除": ("check-circle-outline", "success"),
+        "文件已不存在": ("file-remove-outline", "secondary"),
+        "等待重新核验": ("alert-circle-outline", "warning"),
+    }.get(status, ("clock-outline", "secondary"))
+    fields = [
+        label(episode, "text-body-2 font-weight-bold"),
+        chip(status, icon, color),
+        label(size(item["size"]), "text-caption"),
+    ]
+    if item["links"] > 1:
+        fields.append(chip("硬链接", "link-variant", "secondary"))
+    return node(
+        "div",
+        children=[row_layout(*fields), label(item["path"], "text-caption text-medium-emphasis")],
+        **{"class": "py-2"},
+    )
+
+
+def series_panel(report, row):
+    preview = report["preview"]
+    files = row["files"]
+    finished = sum(f["last"] - f["first"] + 1 for f in files if f["status"] == "已移除")
+    if row["error"]:
+        status = chip("有异常", "alert-circle-outline", "warning")
+    elif preview and files:
+        status = chip(f"可清理 {sum(f['last'] - f['first'] + 1 for f in files)} 集", "flask-outline")
+    elif finished:
+        status = chip(f"移除 {finished} 集", "check-circle-outline", "success")
+    elif files and all(f["status"] == "文件已不存在" for f in files):
+        status = chip("待办已处理", "check-circle-outline", "success")
+    else:
+        status = chip("已跳过", "minus-circle-outline", "secondary")
+    heading = row_layout(label(row["name"], "text-body-2 font-weight-bold"), status)
+    if row["new"] != row["old"]:
+        action = "已推进" if row.get("committed") else "计划"
+        heading["content"].append(label(f"{action} E{row['old']:02} → E{row['new']:02}", "text-caption"))
+    content = [alert(row["error"], "warning")] if row["error"] else []
+    if row["note"]:
+        content.append(label(row["note"], "text-caption text-medium-emphasis"))
+    content.extend(episode_row(item, preview) for item in files)
+    if not content:
+        content.append(label("没有符合条件的文件。", "text-caption"))
+    return panel(heading, content)
+
+
+def report_details(report):
     content = [alert(err, "warning") for err in report["errors"]]
-    content.extend(label(msg) for msg in delta_text(report))
-    if not report["rows"] and not report["errors"]:
-        content.append(label("所选磁盘均未超过阈值，本轮未扫描 Plex。"))
-    for row in report["rows"]:
-        action = "已更新" if row.get("committed") else "计划"
-        content.append(title(f"{row['name']}　{action}起始集 {row['old']} → {row['new']}"))
-        if row["error"]:
-            content.append(alert(row["error"], "error"))
-        for item in row["files"]:
-            number = f"E{item['first']:02}"
-            if item["last"] != item["first"]:
-                number += f"–E{item['last']:02}"
-            status = "预演" if report["preview"] else item["status"]
-            links = " · 仍有其他硬链接" if item["links"] > 1 else ""
-            content.extend(
-                [
-                    label(f"{number}　{size(item['size'])} · {status}{links}"),
-                    label(item["path"], "text-caption text-medium-emphasis mb-2"),
-                ]
-            )
-        if row["note"]:
-            content.append(label(row["note"], "text-caption text-medium-emphasis"))
+    for disk in report["disks"]:
+        if "delta" in disk:
+            changes = [chip(signed_size(disk["delta"]), "harddisk", "secondary")]
+            if "later" in disk:
+                changes.append(chip(f"复测 {signed_size(disk['later'])}", "refresh", "secondary"))
+            content.append(row_layout(label(" · ".join(disk["roots"]), "text-caption"), *changes))
+    if report["rows"]:
+        content.append(panels([series_panel(report, row) for row in report["rows"]]))
     return content
 
 
-def page(config, volumes, subs, history, errors):
-    status = (
-        "未启用"
-        if not config.get("enabled")
-        else ("仅预演" if config.get("dry_run") is not False else "正式清理")
+def report_caption(report):
+    trigger = {"manual": "手动", "scheduled": "定时"}.get(report.get("trigger"))
+    return " · ".join(
+        part for part in (report["time"], trigger, "预演" if report["preview"] else "执行") if part
     )
+
+
+def page(config, volumes, subs, history, errors, state, plugin_id):
     content = [
-        label(
-            f"{status}　·　使用率超过 {config['threshold']}% 触发　·　{config['cron']}",
-            "text-subtitle-2 font-weight-medium",
-        ),
+        controls(config, state, plugin_id),
         *[alert(e, "warning") for e in errors],
     ]
-    content.extend(disks(volumes))
+    if history:
+        latest = history[0]
+        content.extend(
+            [
+                title("最近一轮"),
+                row_layout(outcome(latest), label(report_caption(latest), "text-caption text-medium-emphasis")),
+                node("div", children=[counts(latest)], **{"class": "my-2"}),
+                *report_details(latest),
+            ]
+        )
+    else:
+        content.append(alert("暂无执行记录，可手动执行或立即预演。"))
+
+    if volumes:
+        content.extend([title("存储使用率"), card_grid([overview_disk(disk) for disk in volumes], 230)])
+
     selected = [s for s in subs if selection(s) in (config.get("subscriptions") or [])]
-    content.append(title(f"管理中的订阅 · {len(selected)}"))
-    last = next((h for h in history if h["rows"]), None)
-    for sub in selected:
-        info = sub_item(sub)
-        props = info["props"]
-        row = next((r for r in last["rows"] if r["key"] == info["value"]), None) if last else None
-        if row and row["files"]:
-            count = sum(f["last"] - f["first"] + 1 for f in row["files"])
-            props["subtitle"] += f" · 上次扫描 E{row['old']}–E{row['new'] - 1} 共 {count} 集 / " + size(
-                sum(f["size"] for f in row["files"])
-            )
-        content.append(node("VListItem", title=info["title"], **props))
-    if not selected:
-        content.append(label("请在设置里选择需要管理的在订剧季。"))
-    if not history:
-        content.append(alert("在设置里勾选「保存后立即预演一次」，即可提前查看清理清单。"))
-        return content
     content.extend(
         [
-            title("最近一次检查"),
-            label(history[0]["time"] + "　" + summary(history[0])),
-            *details(history[0]),
-            title("执行历史"),
+            title("订阅与历史"),
+            panels(
+                [
+                    panel(
+                        row_layout(
+                            node("VIcon", "mdi-television-guide", size=18),
+                            label(f"管理中的订阅 · {len(selected)}"),
+                        ),
+                        [
+                            node("VListItem", density="compact", title=info["title"], **info["props"])
+                            for sub in selected
+                            if (info := sub_item(sub))
+                        ]
+                        or [label("请在设置里选择需要管理的在订剧季。")],
+                    ),
+                    panel(
+                        row_layout(
+                            node("VIcon", "mdi-history", size=18),
+                            label(f"执行历史 · {max(0, len(history) - 1)}"),
+                        ),
+                        [
+                            panels(
+                                [
+                                    panel(
+                                        row_layout(
+                                            outcome(report),
+                                            label(report_caption(report), "text-caption"),
+                                            label(summary(report), "text-caption"),
+                                        ),
+                                        [counts(report), *report_details(report)],
+                                    )
+                                    for report in history[1:]
+                                ]
+                            )
+                        ]
+                        if len(history) > 1
+                        else [label("暂无更早记录。")],
+                    ),
+                ]
+            ),
         ]
     )
-    panels = [
-        node(
-            "VExpansionPanel",
-            children=[
-                node("VExpansionPanelTitle", h["time"] + "　" + summary(h)),
-                node("VExpansionPanelText", children=details(h)),
-            ],
-        )
-        for h in history[1:]
-    ]
-    if panels:
-        content.append(node("VExpansionPanels", children=panels, variant="accordion"))
-    else:
-        content.append(label("暂无更早记录"))
     return content
 
 
 def dashboard(volumes, history):
-    content = disks(volumes)
-    if not volumes:
-        content.append(label("未选择可用的媒体库目录"))
-    for preview in (True, False):
-        latest = next((r for r in history if r["preview"] == preview and r["rows"]), None)
-        if latest:
-            content.append(title(summary(latest)))
-            content.append(label(latest["time"], "text-caption text-medium-emphasis"))
+    content = (
+        [card_grid([overview_disk(disk) for disk in volumes], 230)]
+        if volumes
+        else [
+            label("未选择可用的媒体库目录"),
+        ]
+    )
+    if history:
+        latest = history[0]
+        content.extend(
+            [
+                row_layout(outcome(latest), label(report_caption(latest), "text-caption")),
+                counts(latest),
+            ]
+        )
     return content

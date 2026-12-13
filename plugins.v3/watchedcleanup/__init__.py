@@ -1,7 +1,11 @@
 """MoviePilot V3 已看剧集清理。"""
 
 from copy import deepcopy
+from threading import Lock
+from typing import Annotated
+from uuid import uuid4
 
+from app.api.dependencies.auth import get_current_active_superuser
 from app.schemas.types import MessageType
 from app.sdk import scheduler
 from app.sdk.config import settings
@@ -9,6 +13,8 @@ from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 from app.sdk.services import MediaServerHelper
 from apscheduler.triggers.cron import CronTrigger
+from fastapi import Body, Depends, HTTPException
+from pydantic import StrictBool
 
 from . import views
 from .engine import Cleanup, Journal, reason, remeasure, threshold
@@ -22,7 +28,7 @@ class WatchedCleanup(_PluginBase):
     plugin_name = "已看剧集清理"
     plugin_desc = "按磁盘使用率和 Plex 已看状态推进订阅起始集，清理媒体库中的连续已看剧集。"
     plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.1.0"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"
@@ -32,9 +38,19 @@ class WatchedCleanup(_PluginBase):
     _stopped = True
     _problem = ""
 
+    def __init__(self):
+        super().__init__()
+        self._run_gate = Lock()
+        self._running = False
+        self._manual_ticket = None
+        self._run_error = ""
+
     def init_plugin(self, config=None):
-        self._config = {**deepcopy(views.DEFAULTS), **deepcopy(config or {})}
-        self._stopped = False
+        with self._run_gate:
+            self._manual_ticket = None
+            self._run_error = ""
+            self._config = {**deepcopy(views.DEFAULTS), **deepcopy(config or {})}
+            self._stopped = False
         self._problem = ""
         self._trigger = None
         try:
@@ -64,7 +80,59 @@ class WatchedCleanup(_PluginBase):
         return []
 
     def get_api(self):
-        return []
+        admin = [Depends(get_current_active_superuser)]
+        return [
+            {
+                "path": "/run-once",
+                "endpoint": self.queue_once,
+                "methods": ["POST"],
+                "auth": "bear",
+                "dependencies": admin,
+                "summary": "手动执行一次清理或预演",
+            },
+            {
+                "path": "/run-status",
+                "endpoint": self.run_status,
+                "methods": ["GET"],
+                "auth": "bear",
+                "dependencies": admin,
+                "summary": "查询清理任务状态",
+            },
+        ]
+
+    def queue_once(self, preview: Annotated[StrictBool, Body(embed=True)] = True):
+        """使用宿主调度器提交一次性任务。正式执行沿用已保存的开关和阈值。"""
+        with self._run_gate:
+            if self._stopped or (not preview and not self.get_state()):
+                raise HTTPException(409, "请先在设置中启用插件并保存")
+            if self._running or self._manual_ticket:
+                return {"success": True, "message": "已有任务在处理", "data": {"queued": False}}
+            ticket = uuid4().hex
+            self._manual_ticket = ticket
+            self._run_error = ""
+            is_preview = preview or self._config.get("dry_run") is not False
+
+        name = "预演" if is_preview else "手动执行"
+        if not self._schedule(
+            f"manual-{ticket}", self._run, f"已看剧集清理 · {name}", 0, manual=preview, ticket=ticket
+        ):
+            with self._run_gate:
+                if self._manual_ticket == ticket:
+                    self._manual_ticket = None
+                    self._run_error = "调度器未能接受请求，请稍后重试。"
+            raise HTTPException(503, "调度器未能接受请求，请稍后重试")
+        return {"success": True, "message": "任务已提交", "data": {"queued": True}}
+
+    def run_status(self):
+        with self._run_gate:
+            return {
+                "success": True,
+                "data": {
+                    "running": self._running,
+                    "queued": bool(self._manual_ticket) and not self._running,
+                    "error": self._run_error,
+                },
+            }
 
     def get_service(self):
         if not self.get_state() or not self._trigger:
@@ -80,8 +148,10 @@ class WatchedCleanup(_PluginBase):
         ]
 
     def stop_service(self):
-        self._stopped = True
-        self._config = deepcopy(views.DEFAULTS)
+        with self._run_gate:
+            self._stopped = True
+            self._manual_ticket = None
+            self._config = deepcopy(views.DEFAULTS)
 
     def check(self):
         if self.get_state():
@@ -91,8 +161,23 @@ class WatchedCleanup(_PluginBase):
         if not self._stopped:
             return self._run(True)
 
-    def _run(self, manual):
-        config = self._config
+    def _run(self, manual, ticket=None):
+        with self._run_gate:
+            if self._stopped or self._running or self._manual_ticket != ticket:
+                return None
+            self._running = True
+            self._run_error = ""
+            config = self._config
+        try:
+            trigger = "manual" if ticket or manual else "scheduled"
+            return self._execute(manual, config, trigger)
+        finally:
+            with self._run_gate:
+                self._running = False
+                if self._manual_ticket == ticket:
+                    self._manual_ticket = None
+
+    def _execute(self, manual, config, trigger):
         try:
             cleanup = Cleanup(
                 MoviePilot(self.systemconfig),
@@ -100,9 +185,12 @@ class WatchedCleanup(_PluginBase):
                 config,
                 lambda: not self._stopped and self._config is config,
             )
-            report = cleanup.run(manual)
+            report = cleanup.run(manual, trigger=trigger)
         except Exception as exc:
-            logger.error(f"已看剧集清理未能完成 {reason(exc)}")
+            message = reason(exc)
+            with self._run_gate:
+                self._run_error = message
+            logger.error(f"已看剧集清理未能完成 {message}")
             return None
         errors = report["errors"] + [row["error"] for row in report["rows"] if row["error"]]
         logger.info(f"已看剧集清理 {views.summary(report)} · {len(errors)} 项异常")
@@ -174,7 +262,7 @@ class WatchedCleanup(_PluginBase):
         return disks, subs, history, errors
 
     def get_page(self):
-        return views.page(self._config, *self._data())
+        return views.page(self._config, *self._data(), self.run_status()["data"], self.__class__.__name__)
 
     def get_dashboard_meta(self):
         return [{"key": "storage", "name": "已看剧集 · 存储空间"}]
