@@ -266,12 +266,12 @@ class WatchedCleanup(_PluginBase):
         return views.page(self._config, *self._data(), self.run_status()["data"], self.__class__.__name__)
 
     def get_dashboard_meta(self):
-        return [{"key": "storage", "name": "已看剧集 · 存储空间"}]
+        return [{"key": "storage", "name": "已看剧集清理"}]
 
     def get_dashboard(self, key="storage", **kwargs):
         disks, _, history, _ = self._data()
         return (
             {"cols": 12, "md": 6},
-            {"title": "已看剧集 · 存储空间", "refresh": 120},
+            {"title": "已看剧集清理", "refresh": 120},
             views.dashboard(disks, history),
         )

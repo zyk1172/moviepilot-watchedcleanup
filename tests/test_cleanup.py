@@ -217,7 +217,7 @@ def test_strict_threshold(setup, percent, count):
     assert path.exists() == (count == 0)
 
 
-def test_preview_and_scheduler(setup, monkeypatch):
+def test_preview_and_scheduler(setup, monkeypatch, ui_nodes):
     path = setup.add(1)
     setup.pressure["percent"] = 30
     assert setup.run(manual=True)["planned"] == 1
@@ -236,7 +236,7 @@ def test_preview_and_scheduler(setup, monkeypatch):
     assert setup.get().start_episode == 1 and path.exists()
     assert str(path) in json.dumps(plugin.get_page(), ensure_ascii=False)
     form, defaults = plugin.get_form()
-    group = next(item for item in form[0]["content"] if item["props"].get("model") == "subscriptions")
+    group = next(item for item in ui_nodes(form) if item["props"].get("model") == "subscriptions")
     assert group["component"] == "VBtnToggle" and group["props"]["multiple"]
     (card,) = group["content"]
     assert card["component"] == "VBtn" and card["props"]["value"] == selection(setup.get())

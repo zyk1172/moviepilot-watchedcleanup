@@ -12,7 +12,7 @@ from app.startup.initializers.plugins import _prepare_legacy_plugin_import
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_loader():
+def test_loader(ui_nodes):
     loader = PluginLoader(
         plugins_root=ROOT / "plugins.v3",
         import_preparer=_prepare_legacy_plugin_import,
@@ -28,7 +28,7 @@ def test_loader():
     plugin.init_plugin()
     form, defaults = plugin.get_form()
     assert defaults["dry_run"] and not plugin.get_state()
-    settings = form[0]["content"]
+    settings = list(ui_nodes(form))
     status = next(item for item in settings if item["props"].get("model") == "enabled")
     assert status["component"] == "VBtnToggle"
     assert [(button["text"], button["props"]["value"]) for button in status["content"]] == [

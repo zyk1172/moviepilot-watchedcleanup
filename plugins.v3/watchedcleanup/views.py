@@ -38,12 +38,19 @@ def label(text, css="text-body-2"):
     return node("div", text, **{"class": css, "style": "overflow-wrap:anywhere"})
 
 
-def title(text):
-    return label(text, "text-subtitle-1 font-weight-bold mt-4 mb-2")
+def title(text, *, level="h3", css="text-subtitle-1 font-weight-bold"):
+    return node(level, text, **{"class": css, "style": "overflow-wrap:anywhere"})
 
 
-def alert(text, kind="info"):
-    return node("VAlert", text, type=kind, variant="tonal", density="compact", **{"class": "my-2"})
+def alert(text, kind="info", **props):
+    return node(
+        "VAlert",
+        type=kind,
+        variant="tonal",
+        density="compact",
+        children=[node("span", text, style="color:rgb(var(--v-theme-on-surface))")],
+        **props,
+    )
 
 
 def sub_item(sub):
@@ -152,7 +159,7 @@ def subscription_picker(subs):
 
 def form(servers, roots, subs, errors):
     def field(kind, key, name, **props):
-        return node(kind, model=key, label=name, density="comfortable", **props)
+        return node(kind, model=key, label=name, density="compact", variant="outlined", **props)
 
     def toggle(key, name):
         return field("VSwitch", key, name, color="primary", hideDetails=True)
@@ -162,117 +169,139 @@ def form(servers, roots, subs, errors):
             "VRow", children=[node("VCol", children=[child], cols=12, sm=6) for child in children], dense=True
         )
 
-    def heading(text):
-        return form_label(text, "text-subtitle-1 font-weight-bold mt-4 mb-2")
+    def section(name, icon, *children):
+        return node(
+            "VSheet",
+            rounded="lg",
+            border=True,
+            **{"class": "pa-3"},
+            children=[
+                node(
+                    "VSheet",
+                    color="transparent",
+                    **{"class": "d-flex align-center ga-2 mb-3"},
+                    children=[
+                        node("VIcon", f"mdi-{icon}", size=18, color="primary"),
+                        form_label(name, "text-subtitle-2 font-weight-bold"),
+                    ],
+                ),
+                *children,
+            ],
+        )
 
-    multi = dict(multiple=True, chips=True, closableChips=True, clearable=True, noDataText="没有可选项")
-    items = [
-        heading("插件状态"),
-        node(
+    def choice(key, name, options):
+        return node(
             "VBtnToggle",
-            model="enabled",
+            model=key,
             mandatory=True,
             density="comfortable",
             variant="outlined",
             selectedClass="bg-primary",
-            **{"role": "group", "aria-label": "插件状态", "class": "mb-2"},
+            **{"role": "group", "aria-label": name, "class": "mb-2"},
             children=[
                 node(
                     "VBtn",
-                    "停用插件",
-                    value=False,
+                    caption,
+                    value=value,
                     type="button",
-                    **{"aria-pressed": "{{ enabled === false }}"},
-                ),
-                node(
-                    "VBtn",
-                    "启用插件",
-                    value=True,
-                    type="button",
-                    prependIcon="mdi-power",
-                    **{"aria-pressed": "{{ enabled === true }}"},
-                ),
+                    **{
+                        "aria-pressed": f"{{{{ {key} === {dumps(value)} }}}}",
+                    },
+                )
+                for caption, value in options
             ],
-        ),
-        toggle("dry_run", "仅检查（保留订阅和文件）"),
-        alert(
-            "关闭「仅检查」后，达到触发条件时会移除符合规则的连续已看集。其他插件可能联动处理原件和下载任务。",
-            "warning",
-        ),
+        )
+
+    volume_picker = field(
+        "VSelect",
+        "roots",
+        "媒体库目录",
+        items=sorted(roots),
+        multiple=True,
+        chips=True,
+        closableChips=True,
+        clearable=True,
+        noDataText="没有可选项",
+    )
+    limits = node(
+        "VSheet",
+        color="transparent",
+        children=[
+            field(
+                "VTextField",
+                "threshold",
+                "存储使用率超过",
+                type="number",
+                min=1,
+                max=99,
+                suffix="%",
+                show="trigger_mode === 'storage'",
+            ),
+            field(
+                "VTextField",
+                "episode_threshold",
+                "单个订阅在库超过",
+                type="number",
+                min=1,
+                max=99999,
+                suffix="集",
+                show="trigger_mode === 'episodes'",
+                hint="从订阅起始集算起，同一集的不同版本只计一次。",
+                persistentHint=True,
+            ),
+        ],
+    )
+    sections = [
         *[alert(message, "error") for message in errors],
-        heading("监测范围"),
-        field("VSelect", "roots", "媒体库目录", items=sorted(roots), **multi),
-        heading("定时检查"),
-        field("VTextField", "cron", "检查时间（五段 Cron）", placeholder="0 * * * *"),
-        form_label("清理触发条件", "text-body-2 font-weight-medium mb-2"),
-        node(
-            "VBtnToggle",
-            model="trigger_mode",
-            mandatory=True,
-            density="comfortable",
-            variant="outlined",
-            selectedClass="bg-primary",
-            **{"role": "group", "aria-label": "清理触发条件", "class": "mb-3"},
-            children=[
-                node(
-                    "VBtn",
-                    "按存储使用率",
-                    value="storage",
-                    type="button",
-                    **{"aria-pressed": "{{ trigger_mode === 'storage' }}"},
-                ),
-                node(
-                    "VBtn",
-                    "按订阅在库集数",
-                    value="episodes",
-                    type="button",
-                    **{"aria-pressed": "{{ trigger_mode === 'episodes' }}"},
-                ),
-            ],
+        section(
+            "运行方式",
+            "power",
+            grid(
+                choice("enabled", "插件状态", [("停用插件", False), ("启用插件", True)]),
+                toggle("dry_run", "仅检查（保留订阅和文件）"),
+            ),
+            alert(
+                "正式清理会移除符合规则的库内视频。其他插件可能联动处理下载原件和任务。",
+                "warning",
+                show="enabled === true && dry_run === false",
+            ),
         ),
-        field(
-            "VTextField",
-            "threshold",
-            "存储使用率超过",
-            type="number",
-            min=1,
-            max=99,
-            suffix="%",
-            show="trigger_mode === 'storage'",
+        section(
+            "定时检查",
+            "clock-outline",
+            choice(
+                "trigger_mode", "清理触发条件", [("按存储使用率", "storage"), ("按订阅在库集数", "episodes")]
+            ),
+            grid(field("VTextField", "cron", "检查时间（五段 Cron）", placeholder="0 * * * *"), limits),
         ),
-        field(
-            "VTextField",
-            "episode_threshold",
-            "单个订阅在库超过",
-            type="number",
-            min=1,
-            max=99999,
-            suffix="集",
-            show="trigger_mode === 'episodes'",
-            hint="从订阅起始集计算，按所选媒体库中的实际文件去重。",
-            persistentHint=True,
+        section(
+            "媒体库与 Plex",
+            "folder-play-outline",
+            volume_picker,
+            grid(
+                field("VSelect", "server", "Plex 服务器", items=sorted(servers)),
+                field("VTextField", "user", "Plex 用户名或账号 ID", placeholder="留空使用 MP 连接账号"),
+            ),
+            field(
+                "VTextarea",
+                "mapping",
+                "路径映射（可选，每行一组）",
+                rows=1,
+                autoGrow=True,
+                placeholder="/plex/剧集 => /media/剧集",
+                hint="左侧填 Plex 路径，右侧填 MoviePilot 容器路径。路径相同时留空。",
+                persistentHint=True,
+            ),
         ),
-        heading("观看记录"),
-        grid(
-            field("VSelect", "server", "Plex 服务器", items=sorted(servers)),
-            field("VTextField", "user", "Plex 用户名或账号 ID", placeholder="留空使用 MP 连接账号"),
+        section("在订剧集", "television-guide", *subscription_picker(subs)),
+        section(
+            "通知与首次检查",
+            "bell-outline",
+            grid(toggle("notify", "发送清理结果通知"), toggle("once", "保存后检查可清理文件")),
+            form_label("检查结果可在插件详情页查看。", "text-caption text-medium-emphasis"),
         ),
-        field(
-            "VTextarea",
-            "mapping",
-            "路径映射（可选，每行一组）",
-            rows=2,
-            autoGrow=True,
-            placeholder="/plex/剧集 => /media/剧集",
-            hint="左侧填 Plex 路径，右侧填 MoviePilot 容器路径。相同时留空。",
-            persistentHint=True,
-        ),
-        heading("在订剧集"),
-        *subscription_picker(subs),
-        grid(toggle("notify", "发送清理结果通知"), toggle("once", "保存后检查可清理文件")),
-        form_label("保存后会检查所有选定卷，结果可在插件详情页查看。", "text-caption text-medium-emphasis"),
     ]
-    return [node("VForm", children=items)], dict(DEFAULTS)
+    return [node("VForm", children=sections, **{"class": "d-flex flex-column ga-3"})], dict(DEFAULTS)
 
 
 def summary(report):
@@ -293,7 +322,14 @@ def delta_text(report):
 
 
 def chip(text, icon, color="primary"):
-    return node("VChip", text, prependIcon=f"mdi-{icon}", color=color, size="small", variant="tonal")
+    return node(
+        "VChip",
+        text,
+        prependIcon=f"mdi-{icon}",
+        size="small",
+        variant="flat",
+        style=f"background:rgba(var(--v-theme-{color}),.12);color:rgb(var(--v-theme-on-surface))",
+    )
 
 
 def row_layout(*children):
@@ -309,7 +345,7 @@ def card_grid(children, width=165):
 
 
 def action_button(text, icon, api, *, method="GET", params=None, **props):
-    button = node("VBtn", text, prependIcon=f"mdi-{icon}", size="small", **props)
+    button = node("VBtn", text, prependIcon=f"mdi-{icon}", size="small", minHeight=36, **props)
     button["events"] = {"click": {"api": api, "method": method, "params": params or {}}}
     return button
 
@@ -335,12 +371,12 @@ def controls(config, state, plugin_id):
         "episodes": f"单个订阅在库超过 {config['episode_threshold']} 集时触发",
     }.get(trigger_mode, "清理条件无效")
     return node(
-        "VCard",
-        variant="outlined",
-        style="border-color:rgba(var(--v-border-color),var(--v-border-opacity))",
-        **{"class": "pa-3 mb-3"},
+        "VSheet",
+        rounded="lg",
+        border=True,
+        **{"class": "pa-3"},
         children=[
-            row_layout(activity, mode, label(condition)),
+            row_layout(activity, mode, label(condition, "text-caption text-medium-emphasis")),
             node(
                 "div",
                 **{"class": "mt-2"},
@@ -354,6 +390,7 @@ def controls(config, state, plugin_id):
                             params={"preview": False},
                             color="primary",
                             variant="flat",
+                            title="按当前清理条件运行一次",
                             disabled=busy or not enabled,
                         ),
                         action_button(
@@ -363,44 +400,68 @@ def controls(config, state, plugin_id):
                             method="POST",
                             params={"preview": True},
                             variant="tonal",
+                            title="检查所选媒体库，保留订阅和文件",
                             disabled=busy,
                         ),
-                        action_button("刷新结果", "refresh", f"{endpoint}/run-status", variant="text"),
+                        action_button(
+                            "刷新结果",
+                            "refresh",
+                            f"{endpoint}/run-status",
+                            variant="text",
+                            **{"aria-label": "刷新结果"},
+                        ),
                     )
                 ],
-            ),
-            label(
-                "手动执行沿用当前清理条件和「仅检查」设置。「检查可清理文件」会扫描所有选定卷。",
-                "text-caption text-medium-emphasis mt-2",
             ),
             *([alert(state["error"], "error")] if state["error"] else []),
         ],
     )
 
 
-def overview_disk(disk):
+def overview_disk(disk, *, show_paths=False):
     color = "warning" if disk["over"] else "primary"
+    names = " · ".join(root.rstrip("/").rsplit("/", 1)[-1] or root for root in disk["roots"])
     return node(
-        "VCard",
-        variant="outlined",
-        style="border-color:rgba(var(--v-border-color),var(--v-border-opacity))",
-        **{"class": "pa-3"},
+        "div",
+        **{"class": "py-2", "title": " · ".join(disk["roots"])},
         children=[
             row_layout(
-                chip(f"{disk['percent']:.2f}%", "harddisk", color),
-                label(f"可用 {size(disk['free'])} / {size(disk['total'])}", "text-caption"),
+                node("VIcon", "mdi-harddisk", size=16, color=color),
+                label(names, "text-body-2 font-weight-medium"),
+                label(f"{disk['percent']:.1f}%", "text-body-2 font-weight-bold"),
+                *([label("已超阈值", "text-caption font-weight-medium")] if disk["over"] else []),
             ),
             node(
                 "VProgressLinear",
                 modelValue=disk["percent"],
-                height=5,
+                height=4,
                 rounded=True,
                 color=color,
-                **{"class": "my-2"},
+                **{"class": "my-1", "aria-label": f"{names}存储使用率"},
             ),
-            label(" · ".join(disk["roots"]), "text-caption text-medium-emphasis"),
+            label(f"可用 {size(disk['free'])} / {size(disk['total'])}", "text-caption text-medium-emphasis"),
+            *([label(" · ".join(disk["roots"]), "text-caption text-medium-emphasis")] if show_paths else []),
         ],
     )
+
+
+def volume_summary(volumes):
+    if not volumes:
+        return [label("暂无可用的媒体库容量数据。", "text-body-2 text-medium-emphasis")]
+    ordered = sorted(volumes, key=lambda disk: (-disk["percent"], disk["roots"]))
+    content = [overview_disk(ordered[0])]
+    if len(ordered) > 1:
+        content.append(
+            panels(
+                [
+                    panel(
+                        label(f"其他 {len(ordered) - 1} 个存储卷"),
+                        [overview_disk(disk) for disk in ordered[1:]],
+                    )
+                ]
+            )
+        )
+    return content
 
 
 def outcome(report):
@@ -432,6 +493,7 @@ def outcome(report):
 def panel(heading, content):
     return node(
         "VExpansionPanel",
+        elevation=0,
         children=[
             node("VExpansionPanelTitle", children=[heading], **{"class": "py-2", "style": "min-height:48px"}),
             node("VExpansionPanelText", children=content, eager=False),
@@ -440,7 +502,12 @@ def panel(heading, content):
 
 
 def panels(children):
-    return node("VExpansionPanels", children=children, variant="accordion")
+    return node(
+        "VExpansionPanels",
+        children=children,
+        variant="accordion",
+        style="border:1px solid rgba(var(--v-border-color),var(--v-border-opacity));border-radius:8px",
+    )
 
 
 def counts(report):
@@ -510,6 +577,8 @@ def series_panel(report, row):
         status = chip("有异常", "alert-circle-outline", "warning")
     elif "episode_count" in row and row["episode_count"] <= report["condition"]["limit"]:
         status = chip("未超过阈值", "counter", "secondary")
+    elif row.get("retained_torrent") and not finished and not (preview and files):
+        status = chip("整包保留", "package-variant-closed", "warning")
     elif preview and files:
         status = chip(f"可清理 {sum(f['last'] - f['first'] + 1 for f in files)} 集", "file-search-outline")
     elif finished:
@@ -519,7 +588,7 @@ def series_panel(report, row):
     else:
         status = chip("已跳过", "minus-circle-outline", "secondary")
     heading = row_layout(label(row["name"], "text-body-2 font-weight-bold"), status)
-    if row.get("retained_torrent"):
+    if row.get("retained_torrent") and status["text"] != "整包保留":
         heading["content"].append(chip("整包保留", "package-variant-closed", "warning"))
     if "episode_count" in row:
         heading["content"].append(label(f"在库 {row['episode_count']} 集", "text-caption"))
@@ -544,7 +613,15 @@ def report_details(report):
                 changes.append(chip(f"复测 {signed_size(disk['later'])}", "refresh", "secondary"))
             content.append(row_layout(label(" · ".join(disk["roots"]), "text-caption"), *changes))
     if report["rows"]:
-        content.append(panels([series_panel(report, row) for row in report["rows"]]))
+        rows = sorted(
+            report["rows"],
+            key=lambda row: (
+                not bool(row["error"]),
+                not row.get("retained_torrent", False),
+                not bool(row["files"]),
+            ),
+        )
+        content.append(panels([series_panel(report, row) for row in rows]))
     return content
 
 
@@ -555,89 +632,116 @@ def report_caption(report):
     )
 
 
-def page(config, volumes, subs, history, errors, state, plugin_id):
-    content = [
-        controls(config, state, plugin_id),
-        *[alert(e, "warning") for e in errors],
-    ]
-    if history:
-        latest = history[0]
-        content.extend(
-            [
-                title("最近一轮"),
-                row_layout(outcome(latest), label(report_caption(latest), "text-caption text-medium-emphasis")),
-                node("div", children=[counts(latest)], **{"class": "my-2"}),
-                *report_details(latest),
-            ]
-        )
-    else:
-        content.append(alert("暂无记录。可以先检查可清理文件。"))
+def retained_count(report):
+    return sum(bool(row.get("retained_torrent")) for row in report["rows"])
 
-    if volumes:
-        content.extend([title("存储使用率"), card_grid([overview_disk(disk) for disk in volumes], 230)])
 
-    selected = [s for s in subs if selection(s) in (config.get("subscriptions") or [])]
-    content.extend(
-        [
-            title("订阅与历史"),
-            panels(
-                [
-                    panel(
-                        row_layout(
-                            node("VIcon", "mdi-television-guide", size=18),
-                            label(f"管理中的订阅 · {len(selected)}"),
-                        ),
-                        [
-                            node("VListItem", density="compact", title=info["title"], **info["props"])
-                            for sub in selected
-                            if (info := sub_item(sub))
-                        ]
-                        or [label("请在设置里选择需要管理的在订剧季。")],
-                    ),
-                    panel(
-                        row_layout(
-                            node("VIcon", "mdi-history", size=18),
-                            label(f"执行历史 · {max(0, len(history) - 1)}"),
-                        ),
-                        [
-                            panels(
-                                [
-                                    panel(
-                                        row_layout(
-                                            outcome(report),
-                                            label(report_caption(report), "text-caption"),
-                                            label(summary(report), "text-caption"),
-                                        ),
-                                        [counts(report), *report_details(report)],
-                                    )
-                                    for report in history[1:]
-                                ]
-                            )
-                        ]
-                        if len(history) > 1
-                        else [label("暂无更早记录。")],
-                    ),
-                ]
-            ),
-        ]
+def report_heading(report):
+    tags = [outcome(report)]
+    if retained := retained_count(report):
+        tags.append(chip(f"{retained} 部整包保留", "package-variant-closed", "warning"))
+    return row_layout(
+        *tags,
+        label(report_caption(report), "text-caption text-medium-emphasis"),
     )
-    return content
+
+
+def page(config, volumes, subs, history, errors, state, plugin_id):
+    selected = [sub_item(sub) for sub in subs if selection(sub) in (config.get("subscriptions") or [])]
+    latest = history[0] if history else None
+    recent = (
+        [latest_report(latest)]
+        if latest
+        else [label("暂无记录。可以先检查可清理文件。", "text-body-2 text-medium-emphasis mt-2")]
+    )
+
+    secondary = [
+        panel(
+            row_layout(node("VIcon", "mdi-harddisk", size=18), label(f"媒体库存储 · {len(volumes)} 卷")),
+            [
+                overview_disk(disk, show_paths=True)
+                for disk in sorted(volumes, key=lambda disk: -disk["percent"])
+            ]
+            or [label("暂无可用的媒体库容量数据。")],
+        ),
+        panel(
+            row_layout(
+                node("VIcon", "mdi-television-guide", size=18), label(f"管理中的订阅 · {len(selected)}")
+            ),
+            [node("VListItem", density="compact", title=item["title"], **item["props"]) for item in selected]
+            or [label("请在设置里选择需要管理的在订剧季。")],
+        ),
+        panel(
+            row_layout(node("VIcon", "mdi-history", size=18), label(f"执行历史 · {max(0, len(history) - 1)}")),
+            [
+                panels(
+                    [
+                        panel(
+                            row_layout(
+                                outcome(report),
+                                label(report_caption(report), "text-caption"),
+                                label(summary(report), "text-caption"),
+                            ),
+                            [counts(report), *report_details(report)],
+                        )
+                        for report in history[1:]
+                    ]
+                )
+            ]
+            if len(history) > 1
+            else [label("暂无更早记录。")],
+        ),
+    ]
+    return [
+        controls(config, state, plugin_id),
+        *[alert(error, "warning") for error in errors],
+        node("section", **{"class": "mt-4"}, children=[title("最近一次执行"), *recent]),
+        node(
+            "section",
+            **{"class": "mt-4"},
+            children=[title("存储与记录", css="text-subtitle-2 mb-2"), panels(secondary)],
+        ),
+    ]
+
+
+def latest_report(report):
+    detail = report_details(report)
+    info = [report_heading(report), counts(report)]
+    if detail:
+        count = len(report["rows"])
+        heading = row_layout(
+            node("VIcon", "mdi-format-list-bulleted", size=18),
+            label(f"逐剧结果 · {count} 部" if count else "本轮明细"),
+        )
+        info.append(panels([panel(heading, detail)]))
+    return node("div", children=info, **{"class": "d-flex flex-column ga-2 mt-2"})
 
 
 def dashboard(volumes, history):
-    content = (
-        [card_grid([overview_disk(disk) for disk in volumes], 230)]
-        if volumes
-        else [
-            label("未选择可用的媒体库目录"),
-        ]
-    )
-    if history:
-        latest = history[0]
-        content.extend(
-            [
-                row_layout(outcome(latest), label(report_caption(latest), "text-caption")),
-                counts(latest),
-            ]
+    latest = history[0] if history else None
+    if latest:
+        values = (
+            [f"可清理 {latest['planned']} 集", f"文件 {size(latest['estimate'])}"]
+            if latest["preview"]
+            else [f"已移除 {latest['removed']} 集", f"文件 {size(latest['bytes'])}"]
         )
-    return content
+        samples = [d.get("later", d.get("delta")) for d in latest["disks"]]
+        if any(value is not None for value in samples):
+            values.append(f"可用空间 {signed_size(sum(value for value in samples if value is not None))}")
+        activity = [
+            report_heading(latest),
+            label(" · ".join(values), "text-body-2 font-weight-medium"),
+        ]
+    else:
+        activity = [label("暂无执行记录", "text-body-2 text-medium-emphasis")]
+    return [
+        node(
+            "div",
+            children=[
+                *activity,
+                node("VDivider"),
+                *volume_summary(volumes),
+            ],
+            **{"class": "d-flex flex-column ga-2"},
+        )
+    ]
