@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 import pytest
 from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
-from app.db.models.downloadhistory import DownloadFiles
+from app.db.models.downloadhistory import DownloadFiles, DownloadHistory
 from app.db.models.subscribe import Subscribe
 from app.db.models.transferhistory import TransferHistory
 from app.db.oper.subscribe import SubscribeOper
@@ -149,6 +149,7 @@ def setup(tmp_path, db, monkeypatch):
                 episodes=span,
                 status=True,
                 mode="link",
+                date="2026-01-01 00:00:00",
                 dest_fileitem=dict(path=str(dest), type="file", storage="local"),
                 **(dict(downloader="test-downloader", download_hash=torrent) if torrent else {}),
                 **identity,
@@ -923,6 +924,96 @@ def torrent_manifest(setup, monkeypatch, videos):
         lambda key, *, downloader: [NS(name=path) for path in videos.get(key, [])],
     )
     return videos
+
+
+def plex_history(setup, **event_overrides):
+    setup.show.title = "星海"
+    setup.show.librarySectionID = 5
+    setup.section.search.return_value = [setup.show]
+    setup.plex.myPlexAccount = lambda: NS(username="viewer", id=900)
+    setup.plex.systemAccounts = lambda: [NS(name="viewer", id=7), NS(name="other", id=8)]
+    page = ET.Element("MediaContainer", totalSize="1")
+    event = dict(
+        accountID="7",
+        librarySectionID="5",
+        type="episode",
+        grandparentTitle="星海",
+        parentIndex="1",
+        index="1",
+        viewedAt="1790000000",
+        historyKey="/status/sessions/history/123",
+    )
+    ET.SubElement(page, "Video", event | event_overrides)
+    setup.plex.query = Mock(return_value=page)
+
+
+def test_missing_episode_with_same_account_history_can_advance(setup, monkeypatch):
+    missing, current = setup.add(1, torrent="batch"), setup.add(2, torrent="batch")
+    torrent_manifest(setup, monkeypatch, {"batch": [missing.name, current.name]})
+    missing.unlink()
+    setup.episodes.pop(0)
+    plex_history(setup)
+
+    check = setup.run(manual=True)
+    assert check["rows"][0]["new"] == 3 and check["planned"] == 1, check
+    assert check["rows"][0]["files"][0]["status"] == "已看且库文件缺失"
+    assert setup.plex.query.call_args.kwargs["params"]["accountID"] == "7"
+    assert current.exists() and setup.get().start_episode == 1
+
+    report = setup.run()
+    assert report["removed"] == 1 and setup.get().start_episode == 3, report
+    assert not report["errors"] and not report["rows"][0]["error"], report
+    assert not current.exists()
+    assert all((setup.managed_download / item.name).exists() for item in (missing, current))
+
+
+@pytest.mark.parametrize("case", ["other-account", "old-history", "path-present", "unknown-pack-member"])
+def test_missing_episode_requires_verified_history_absence_and_whole_pack(setup, monkeypatch, case):
+    missing, current = setup.add(1, torrent="batch"), setup.add(2, torrent="batch")
+    names = [missing.name, current.name]
+    if case == "unknown-pack-member":
+        names.append("S01E03.mkv")
+        (setup.managed_download / names[-1]).write_bytes(b"sample")
+    torrent_manifest(setup, monkeypatch, {"batch": names})
+    setup.episodes.pop(0)
+    if case != "path-present":
+        missing.unlink()
+    overrides = {"other-account": {"accountID": "8"}, "old-history": {"viewedAt": "1700000000"}}
+    plex_history(setup, **overrides.get(case, {}))
+
+    report = setup.run()
+    assert report["removed"] == 0 and setup.get().start_episode == 1 and current.exists(), report
+    assert bool(report["rows"][0].get("retained_torrent")) == (case == "unknown-pack-member")
+
+
+@pytest.mark.parametrize("case", ["verified", "wrong-version", "unavailable"])
+def test_stale_shared_hash_requires_exact_source_in_the_correct_inventory(setup, db, monkeypatch, case):
+    first = setup.add(1, torrent="first-torrent")
+    second = setup.add(2, torrent="first-torrent")
+    db.add(
+        DownloadHistory(
+            type="电视剧",
+            media_source="themoviedb",
+            media_id="925",
+            title="星海",
+            seasons="S01",
+            episodes="E02",
+            path=str(setup.managed_download),
+            downloader="test-downloader",
+            download_hash="other-torrent",
+        )
+    )
+    inventories = {"first-torrent": [first.name]}
+    if case != "unavailable":
+        inventories["other-torrent"] = [second.name if case == "verified" else "Other.S01E02.mkv"]
+    torrent_manifest(setup, monkeypatch, inventories)
+
+    report = setup.run()
+    verified = case == "verified"
+    assert report["removed"] == (2 if verified else 1), report
+    assert setup.get().start_episode == (3 if verified else 2)
+    assert not first.exists() and second.exists() != verified
+    assert bool(report["rows"][0].get("retained_torrent")) != verified
 
 
 @pytest.mark.parametrize("mode", ["storage", "episodes"])

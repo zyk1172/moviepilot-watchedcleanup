@@ -1,6 +1,7 @@
 """MoviePilot V3 接入。只读整理历史，订阅变更复用宿主事务与事件。"""
 
 from asyncio import run_coroutine_threadsafe
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 from app.application.mediaserver import MediaServerQueryError
@@ -14,7 +15,7 @@ from app.db.oper.downloadhistory import DownloadHistoryOper
 from app.db.oper.subscribe import SubscribeOper
 from app.db.oper.transferhistory import TransferHistoryOper
 from app.runtime.loop import main_loop_registry
-from app.schemas.query import QueryPageRequest, TransferHistoryFilter
+from app.schemas.query import DownloadHistoryFilter, QueryPageRequest, TransferHistoryFilter
 from app.schemas.types import MediaType, SystemConfigKey
 from app.sdk.config import settings
 from app.sdk.services import MediaServerHelper
@@ -86,7 +87,10 @@ class MoviePilot:
             if match is None:
                 raise Blocked("库文件的整理记录归属冲突")
             matches.append(match)
-        if current_record(matches) != record:
+        current = current_record(matches)
+        if not record.organized_at:
+            current = replace(current, organized_at="")
+        if current != record:
             raise Blocked("库文件对应的当前整理记录已改变")
 
     def torrent_for(self, record, downloads):
@@ -116,6 +120,46 @@ class MoviePilot:
         ):
             raise Blocked("无法确认下载文件所属的种子")
         return None
+
+    def verified_torrent(self, sub, record, downloads, inventories):
+        """确认种子清单包含实际原件，错配的整理哈希不能把不同种子归成一包。"""
+
+        def inventory(torrent):
+            if torrent not in inventories:
+                inventories[torrent] = self.torrent_videos(torrent)
+            return inventories[torrent]
+
+        torrent = self.torrent_for(record, downloads)
+        if not torrent or record.src in inventory(torrent):
+            return torrent
+        episodes = f"E{record.first:02}"
+        if record.last != record.first:
+            episodes += f"-E{record.last:02}"
+        rows, count = self.download_history.query(
+            DownloadHistoryFilter(
+                media_source=sub.media_source,
+                media_id=sub.media_id,
+                media_types=(MediaType.TV,),
+                seasons=f"S{sub.season:02}",
+                episodes=episodes,
+            ),
+            QueryPageRequest(page=1, count=200),
+        )
+        if count > len(rows):
+            raise Blocked("候选下载记录过多，无法唯一确认种子")
+        candidates = {
+            (row.downloader, row.download_hash.lower())
+            for row in rows
+            if row.downloader and row.download_hash and (row.episode_group or "") == (sub.episode_group or "")
+        } - {torrent}
+        if len(candidates) == 1:
+            (candidate,) = candidates
+            try:
+                if record.src in inventory(candidate):
+                    return candidate
+            except (Blocked, OSError) as exc:
+                raise Blocked(f"无法核实正确种子的完整清单（{exc}）") from None
+        raise Blocked("整理记录的种子不包含当前原件，无法确认正确种子的完整清单")
 
     def torrent_videos(self, torrent):
         """实时读取完整的种子文件清单，包括未下载或未整理的分集。"""
