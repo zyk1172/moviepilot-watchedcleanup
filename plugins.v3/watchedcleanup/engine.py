@@ -1,4 +1,4 @@
-"""每轮先固定超线卷。按订阅提交起始集，持久化可恢复的逐文件操作。"""
+"""按触发条件筛选清理范围，提交起始集并记录可恢复的逐文件操作。"""
 
 import json
 import os
@@ -79,10 +79,19 @@ def remeasure(disks, key):
             continue
 
 
-def threshold(value):
-    if not str(value).isdigit() or not 1 <= int(value) <= 99:
-        raise Blocked("阈值必须是 1 至 99 的整数")
-    return int(value)
+def cleanup_condition(config):
+    """仅验证当前选中的条件，旧配置保留按存储使用率执行的规则。"""
+    mode = config.get("trigger_mode", "storage")
+    if mode == "storage":
+        raw, maximum, message = config.get("threshold", 90), 99, "存储阈值必须是 1 至 99 的整数"
+    elif mode == "episodes":
+        raw, maximum, message = config.get("episode_threshold", 20), 99999, "在库集数必须是 1 至 99999 的整数"
+    else:
+        raise Blocked("请选择有效的清理触发条件")
+    raw = str(raw)
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 5 or not 1 <= int(raw) <= maximum:
+        raise Blocked(message)
+    return mode, int(raw)
 
 
 def new_report(preview):
@@ -124,21 +133,24 @@ class Cleanup:
         config = self.config
         if not manual and config.get("enabled") is not True:
             raise Blocked("插件未启用")
-        limit = threshold(config.get("threshold", 90))
+        mode, limit = cleanup_condition(config) if not manual else (None, None)
+        self.report["condition"] = {"mode": mode, "limit": limit}
         self.roots, self.downloads = self.host.directories(config)
         mounts, failed = volumes(self.roots)
-        self.report["disks"] = disk_rows(mounts, limit)
+        storage_limit = limit if mode == "storage" else None
+        self.report["disks"] = disk_rows(mounts, storage_limit)
         self.report["errors"].extend("目录或挂载不可用 " + name for name in failed)
-        self.mounts = {name: v for name, v in mounts.items() if manual or v.over(limit)}
+        self.mounts = (
+            mounts
+            if storage_limit is None
+            else {name: volume for name, volume in mounts.items() if volume.over(storage_limit)}
+        )
         if not self.mounts:
             return
         selected = config.get("subscriptions")
         if not isinstance(selected, list) or not selected:
             raise Blocked("尚未勾选在订剧集")
-        self.plex = self.host.plex(config)
-        self.scope = digest(
-            [self.plex.identity, config.get("server"), config.get("mapping"), sorted(self.roots)]
-        )
+        self.plex = None
         found = set()
         for sub in self.host.subscriptions():
             if not eligible(sub) or (key := selection(sub)) not in selected:
@@ -156,7 +168,7 @@ class Cleanup:
             }
             self.report["rows"].append(row)
             try:
-                self.process(sub, row)
+                self.process(sub, row, limit if mode == "episodes" else None)
             except Exception as exc:
                 row["error"] = reason(exc)
             if not self.active():
@@ -164,11 +176,42 @@ class Cleanup:
         if set(selected) - found:
             self.report["errors"].append("部分勾选的订阅已结束、暂停或身份变化，已跳过")
 
-    def plan(self, sub, row):
-        entries, owners = self.plex.season(sub)
+    def connect_plex(self):
+        if self.plex is None:
+            config = self.config
+            self.plex = self.host.plex(config)
+            self.scope = digest(
+                [self.plex.identity, config.get("server"), config.get("mapping"), sorted(self.roots)]
+            )
+
+    def records_by_path(self, sub):
         records = defaultdict(list)
         for record in self.host.records(sub):
             records[record.dest].append(record)
+        return records
+
+    def count_episodes(self, sub, records):
+        """按当前订阅范围统计实际存在的分集，同一集的多个版本只算一次。"""
+        first = sub.start_episode or 1
+        episodes = set()
+        for matches in records.values():
+            if len(matches) != 1:
+                continue
+            record = matches[0]
+            last = min(record.last, sub.total_episode) if sub.total_episode else record.last
+            begin = max(first, record.first)
+            if begin > last:
+                continue
+            try:
+                inspect_file(record, self.mounts, self.downloads)
+                self.host.check_record(sub, record)
+            except Blocked, OSError:
+                continue
+            episodes.update(range(begin, last + 1))
+        return len(episodes)
+
+    def plan(self, sub, row, records):
+        entries, owners = self.plex.season(sub)
         first = sub.start_episode or 1
         tasks = []
         while not sub.total_episode or first <= sub.total_episode:
@@ -205,7 +248,7 @@ class Cleanup:
     def check_task(self, sub, task, *, remove=False):
         volume = self.mounts.get(task["root"])
         if not volume or list(volume.identity) != task["mount"]:
-            raise Blocked("原存储卷未触发、已卸载或发生变化")
+            raise Blocked("原存储卷不在本轮清理范围、已卸载或发生变化")
         record = Record(**task["record"])
         self.host.check_record(sub, record)
         if remove:
@@ -213,11 +256,12 @@ class Cleanup:
             self.current(sub, sub.start_episode or 1)
         inspect_file(record, self.mounts, self.downloads, expected=task["stamp"], remove=remove)
 
-    def process(self, sub, row):
+    def process(self, sub, row, episode_limit):
         key = "pending-" + selection(sub)
         pending = self.journal.read(key, None)
         retry = bool(pending and row["old"] == pending["new"])
         if retry:
+            self.connect_plex()
             if pending["scope"] != self.scope:
                 raise Blocked("有待恢复的清理，原 Plex 用户、路径映射或监测目录已变化")
             row["old"] = pending["old"]
@@ -226,7 +270,14 @@ class Cleanup:
         else:
             if pending and row["old"] != pending["old"]:
                 raise Blocked("待恢复记录与当前订阅起始集不一致，已停止")
-            plan = self.plan(sub, row)
+            records = self.records_by_path(sub)
+            if episode_limit is not None:
+                row["episode_count"] = self.count_episodes(sub, records)
+                if row["episode_count"] <= episode_limit:
+                    row["note"] = f"当前在库 {row['episode_count']} 集，未超过 {episode_limit} 集。"
+                    return
+            self.connect_plex()
+            plan = self.plan(sub, row, records)
         row["new"] = plan["new"]
         if not plan["tasks"]:
             return

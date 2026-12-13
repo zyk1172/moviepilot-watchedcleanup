@@ -601,3 +601,134 @@ def test_manual_routes_require_superuser(setup, monkeypatch):
     schedule.assert_not_called()
     assert client.post(url, json={"preview": True}, headers=headers).json()["data"]["queued"]
     schedule.assert_called_once()
+
+
+@pytest.mark.parametrize("limit, disk_usage, removed", [(4, 99, 0), (3, 99, 0), (2, 30, 1)])
+def test_episode_trigger_is_strict_and_independent_of_storage(setup, limit, disk_usage, removed):
+    setup.config.update(trigger_mode="episodes", episode_threshold=str(limit), threshold="无效值")
+    setup.pressure["percent"] = disk_usage
+    first = setup.add(1)
+    unwatched = setup.add(2, watched=False)
+    later = setup.add(3)
+    report = setup.run()
+    assert report["condition"] == {"mode": "episodes", "limit": limit}
+    assert report["rows"][0]["episode_count"] == 3
+    assert report["removed"] == removed
+    assert first.exists() == (removed == 0)
+    assert unwatched.exists() and later.exists()
+    assert setup.get().start_episode == removed + 1
+
+
+def test_legacy_storage_trigger_ignores_episode_limit(setup):
+    setup.config["episode_threshold"] = "无效值"
+    setup.pressure["percent"] = 90
+    setup.add(1)
+    setup.add(2)
+    result = setup.run()
+    assert result["condition"] == {"mode": "storage", "limit": 90}
+    assert result["rows"] == [] and result["removed"] == 0
+
+
+def test_episode_count_uses_active_season_real_files_and_deduplicates_versions(setup, db):
+    setup.config.update(trigger_mode="episodes", episode_threshold=2)
+    SubscribeOper().update(setup.sid, {"start_episode": 2})
+    setup.add(1)
+    setup.add(2, 3)
+    removed = setup.add(4)
+    removed.unlink()
+    other = setup.tmp / "outside"
+    other.mkdir()
+    setup.add(5, root=other)
+    duplicate = setup.library / "S01E02.other.mkv"
+    second_source = setup.download / duplicate.name
+    second_source.write_bytes(b"alternative encode")
+    os.link(second_source, duplicate)
+    db.add(
+        TransferHistory(
+            src=str(second_source),
+            src_storage="local",
+            dest=str(duplicate),
+            dest_storage="local",
+            type="电视剧",
+            media_source="themoviedb",
+            media_id="925",
+            seasons="S01",
+            episodes="E02-E03",
+            status=True,
+        )
+    )
+    report = setup.run()
+    assert report["rows"][0]["episode_count"] == 2
+    assert report["removed"] == 0
+    assert duplicate.exists()
+
+
+def test_episode_threshold_applies_to_each_subscription(setup, db, monkeypatch):
+    setup.config.update(trigger_mode="episodes", episode_threshold=2)
+    first = setup.add(1)
+    setup.add(2)
+    other = db.add(
+        Subscribe(
+            name="另一个订阅",
+            username="tester",
+            state="R",
+            season=1,
+            start_episode=1,
+            total_episode=5,
+            type="电视剧",
+            media_source="themoviedb",
+            media_id="926",
+        )
+    )
+    setup.config["subscriptions"].append(selection(other))
+    dest, source = setup.library / "Other.S01E01.mkv", setup.download / "Other.S01E01.mkv"
+    source.write_bytes(b"sample")
+    os.link(source, dest)
+    db.add(
+        TransferHistory(
+            src=str(source),
+            src_storage="local",
+            dest=str(dest),
+            dest_storage="local",
+            type="电视剧",
+            media_source="themoviedb",
+            media_id="926",
+            seasons="S01",
+            episodes="E01",
+            status=True,
+        )
+    )
+    plex = Mock(side_effect=AssertionError("集数没有达到阈值，不需要查询 Plex"))
+    monkeypatch.setattr(setup.host, "plex", plex)
+    report = setup.run()
+    assert {row["episode_count"] for row in report["rows"]} == {1, 2}
+    plex.assert_not_called()
+    assert report["removed"] == 0 and first.exists() and dest.exists()
+
+
+def test_episode_mode_retries_committed_work_even_if_count_has_dropped(setup, monkeypatch):
+    setup.config.update(trigger_mode="episodes", episode_threshold=2)
+    first, second, third = setup.add(1), setup.add(2), setup.add(3)
+    inspect = engine.inspect_file
+
+    def fail_second(record, *args, **kwargs):
+        if record.first == 2 and kwargs.get("remove"):
+            raise PermissionError()
+        return inspect(record, *args, **kwargs)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(engine, "inspect_file", fail_second)
+        assert setup.run()["removed"] == 1
+    assert setup.get().start_episode == 4
+    assert not first.exists() and second.exists() and third.exists()
+    assert setup.run()["removed"] == 2
+    assert not second.exists() and not third.exists()
+
+
+@pytest.mark.parametrize("mode,limit", [("episodes", "0"), ("episodes", "1.5"), ("unknown", "10")])
+def test_invalid_trigger_config_blocks_cleanup_but_allows_explicit_check(setup, mode, limit):
+    setup.config.update(trigger_mode=mode, episode_threshold=limit)
+    path = setup.add(1)
+    assert setup.run()["errors"]
+    assert setup.run(manual=True)["planned"] == 1
+    assert path.exists()

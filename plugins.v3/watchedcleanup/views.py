@@ -11,7 +11,9 @@ DEFAULTS = {
     "once": False,
     "server": "",
     "user": "",
+    "trigger_mode": "storage",
     "threshold": 90,
+    "episode_threshold": 20,
     "cron": "0 * * * *",
     "mapping": "",
     "roots": [],
@@ -194,15 +196,61 @@ def form(servers, roots, subs, errors):
         ),
         toggle("dry_run", "仅检查（保留订阅和文件）"),
         alert(
-            "关闭「仅检查」后，超线卷上符合条件的连续已看集将全部移除。其他插件可能联动处理原件和下载任务。",
+            "关闭「仅检查」后，达到触发条件时会移除符合规则的连续已看集。其他插件可能联动处理原件和下载任务。",
             "warning",
         ),
         *[alert(message, "error") for message in errors],
         heading("监测范围"),
         field("VSelect", "roots", "媒体库目录", items=sorted(roots), **multi),
-        grid(
-            field("VTextField", "threshold", "使用率超过此值才清理", type="number", min=1, max=99, suffix="%"),
-            field("VTextField", "cron", "定时检查（五段 Cron）", placeholder="0 * * * *"),
+        heading("定时检查"),
+        field("VTextField", "cron", "检查时间（五段 Cron）", placeholder="0 * * * *"),
+        form_label("清理触发条件", "text-body-2 font-weight-medium mb-2"),
+        node(
+            "VBtnToggle",
+            model="trigger_mode",
+            mandatory=True,
+            density="comfortable",
+            variant="outlined",
+            selectedClass="bg-primary",
+            **{"role": "group", "aria-label": "清理触发条件", "class": "mb-3"},
+            children=[
+                node(
+                    "VBtn",
+                    "按存储使用率",
+                    value="storage",
+                    type="button",
+                    **{"aria-pressed": "{{ trigger_mode === 'storage' }}"},
+                ),
+                node(
+                    "VBtn",
+                    "按订阅在库集数",
+                    value="episodes",
+                    type="button",
+                    **{"aria-pressed": "{{ trigger_mode === 'episodes' }}"},
+                ),
+            ],
+        ),
+        field(
+            "VTextField",
+            "threshold",
+            "存储使用率超过",
+            type="number",
+            min=1,
+            max=99,
+            suffix="%",
+            show="trigger_mode === 'storage'",
+        ),
+        field(
+            "VTextField",
+            "episode_threshold",
+            "单个订阅在库超过",
+            type="number",
+            min=1,
+            max=99999,
+            suffix="集",
+            show="trigger_mode === 'episodes'",
+            hint="从订阅起始集计算，按所选媒体库中的实际文件去重。",
+            persistentHint=True,
         ),
         heading("观看记录"),
         grid(
@@ -281,13 +329,18 @@ def controls(config, state, plugin_id):
         if not enabled
         else chip("已启用", "check-circle-outline", "success")
     )
+    trigger_mode = config.get("trigger_mode", "storage")
+    condition = {
+        "storage": f"存储使用率超过 {config['threshold']}% 时触发",
+        "episodes": f"单个订阅在库超过 {config['episode_threshold']} 集时触发",
+    }.get(trigger_mode, "清理条件无效")
     return node(
         "VCard",
         variant="outlined",
         style="border-color:rgba(var(--v-border-color),var(--v-border-opacity))",
         **{"class": "pa-3 mb-3"},
         children=[
-            row_layout(activity, mode, label(f"使用率超过 {config['threshold']}% 时清理")),
+            row_layout(activity, mode, label(condition)),
             node(
                 "div",
                 **{"class": "mt-2"},
@@ -317,7 +370,7 @@ def controls(config, state, plugin_id):
                 ],
             ),
             label(
-                "手动执行沿用阈值和「仅检查」设置。「检查可清理文件」会扫描所有选定卷。",
+                "手动执行沿用当前清理条件和「仅检查」设置。「检查可清理文件」会扫描所有选定卷。",
                 "text-caption text-medium-emphasis mt-2",
             ),
             *([alert(state["error"], "error")] if state["error"] else []),
@@ -354,7 +407,20 @@ def outcome(report):
     count = len(report["errors"]) + sum(bool(row["error"]) for row in report["rows"])
     if count:
         return chip(f"{count} 项异常", "alert-circle-outline", "warning")
-    if report["disks"] and not report["rows"] and not any(disk["over"] for disk in report["disks"]):
+    condition = report.get("condition", {})
+    rows = report["rows"]
+    if (
+        condition.get("mode") == "episodes"
+        and rows
+        and all(row.get("episode_count", float("inf")) <= condition["limit"] for row in rows)
+    ):
+        return chip("未超过集数阈值", "counter", "secondary")
+    if (
+        condition.get("mode", "storage") == "storage"
+        and report["disks"]
+        and not rows
+        and not any(disk["over"] for disk in report["disks"])
+    ):
         return chip("未达阈值", "gauge-empty", "secondary")
     if report["preview"]:
         return chip("检查完成", "file-search-outline")
@@ -442,6 +508,8 @@ def series_panel(report, row):
     finished = sum(f["last"] - f["first"] + 1 for f in files if f["status"] == "已移除")
     if row["error"]:
         status = chip("有异常", "alert-circle-outline", "warning")
+    elif "episode_count" in row and row["episode_count"] <= report["condition"]["limit"]:
+        status = chip("未超过阈值", "counter", "secondary")
     elif preview and files:
         status = chip(f"可清理 {sum(f['last'] - f['first'] + 1 for f in files)} 集", "file-search-outline")
     elif finished:
@@ -451,6 +519,8 @@ def series_panel(report, row):
     else:
         status = chip("已跳过", "minus-circle-outline", "secondary")
     heading = row_layout(label(row["name"], "text-body-2 font-weight-bold"), status)
+    if "episode_count" in row:
+        heading["content"].append(label(f"在库 {row['episode_count']} 集", "text-caption"))
     if row["new"] != row["old"]:
         action = "已推进" if row.get("committed") else "计划"
         heading["content"].append(label(f"{action} E{row['old']:02} → E{row['new']:02}", "text-caption"))

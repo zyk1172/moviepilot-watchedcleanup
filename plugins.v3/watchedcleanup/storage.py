@@ -128,7 +128,7 @@ def disk_rows(mounts, limit):
                 "total": volume.total,
                 "free": volume.free,
                 "percent": round(100 * (volume.total - volume.free) / volume.total, 2),
-                "over": volume.over(limit),
+                "over": limit is not None and volume.over(limit),
             },
         )
         row["roots"].append(volume.root)
