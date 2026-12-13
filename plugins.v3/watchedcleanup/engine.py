@@ -10,7 +10,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from .evidence import Record, digest, eligible, folder, match_group, selection
+from .evidence import Record, current_record, digest, eligible, folder, match_group, selection
 from .storage import Blocked, directory, disk_rows, inspect_file, measure, volumes
 
 
@@ -195,14 +195,12 @@ class Cleanup:
         first = sub.start_episode or 1
         episodes = set()
         for matches in records.values():
-            if len(matches) != 1:
-                continue
-            record = matches[0]
-            last = min(record.last, sub.total_episode) if sub.total_episode else record.last
-            begin = max(first, record.first)
-            if begin > last:
-                continue
             try:
+                record = current_record(matches)
+                last = min(record.last, sub.total_episode) if sub.total_episode else record.last
+                begin = max(first, record.first)
+                if begin > last:
+                    continue
                 inspect_file(record, self.mounts, self.downloads)
                 self.host.check_record(sub, record)
             except Blocked, OSError:
@@ -250,10 +248,10 @@ class Cleanup:
         if not volume or list(volume.identity) != task["mount"]:
             raise Blocked("原存储卷不在本轮清理范围、已卸载或发生变化")
         record = Record(**task["record"])
-        self.host.check_record(sub, record)
         if remove:
             self.plex.verify(sub, task["group"])
             self.current(sub, sub.start_episode or 1)
+        self.host.check_record(sub, record)
         inspect_file(record, self.mounts, self.downloads, expected=task["stamp"], remove=remove)
 
     def process(self, sub, row, episode_limit):

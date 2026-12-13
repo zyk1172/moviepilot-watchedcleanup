@@ -8,7 +8,7 @@ from app.schemas.query import QueryPageRequest, TransferHistoryFilter
 from app.schemas.types import MediaType, SystemConfigKey
 from app.sdk.services import MediaServerHelper
 
-from .evidence import PlexEvidence, eligible, record_for, snapshot
+from .evidence import PlexEvidence, current_record, eligible, record_for, snapshot
 from .storage import Blocked, absolute, mappings
 
 
@@ -47,29 +47,35 @@ class MoviePilot:
             service.instance.get_plex(), (config.get("user") or "").strip(), mappings(config.get("mapping"))
         )
 
-    def records(self, sub):
-        filters = TransferHistoryFilter(
-            media_source=sub.media_source, media_id=sub.media_id, media_types=(MediaType.TV,), status=True
-        )
+    def history_rows(self, filters):
         page = 1
         while True:
             rows, count = self.history.query(filters, QueryPageRequest(page=page, count=200))
-            for row in rows:
-                if record := record_for(sub, row):
-                    yield record
+            yield from rows
             if page * 200 >= count:
                 return
             if not rows:
                 raise Blocked("整理记录分页不完整")
             page += 1
 
-    def check_record(self, sub, record):
-        rows, _ = self.history.query(
-            TransferHistoryFilter(dest=record.dest, status=True), QueryPageRequest(count=2)
+    def records(self, sub):
+        filters = TransferHistoryFilter(
+            media_source=sub.media_source, media_id=sub.media_id, media_types=(MediaType.TV,), status=True
         )
-        local = [r for r in rows if r.dest_storage == "local"]
-        if len(rows) != 1 or len(local) != 1 or record_for(sub, local[0]) != record:
-            raise Blocked("库文件整理记录冲突或已改变")
+        for row in self.history_rows(filters):
+            if record := record_for(sub, row):
+                yield record
+
+    def check_record(self, sub, record):
+        rows = self.history_rows(TransferHistoryFilter(dest=record.dest, status=True))
+        matches = []
+        for row in rows:
+            match = record_for(sub, row)
+            if match is None:
+                raise Blocked("库文件的整理记录归属冲突")
+            matches.append(match)
+        if current_record(matches) != record:
+            raise Blocked("库文件对应的当前整理记录已改变")
 
     def get(self, sid):
         return self.chain.subscription_repository.get(sid)

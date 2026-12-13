@@ -732,3 +732,91 @@ def test_invalid_trigger_config_blocks_cleanup_but_allows_explicit_check(setup, 
     assert setup.run()["errors"]
     assert setup.run(manual=True)["planned"] == 1
     assert path.exists()
+
+
+def add_history_version(db, setup, dest, tag, *, episode="E01", media_id="925"):
+    source = setup.download / f"{dest.stem}.{tag}.mkv"
+    source.write_bytes(tag.encode())
+    db.add(
+        TransferHistory(
+            src=str(source),
+            src_storage="local",
+            dest=str(dest),
+            dest_storage="local",
+            seasons="S01",
+            episodes=episode,
+            status=True,
+            mode="link",
+            type="电视剧",
+            media_source="themoviedb",
+            media_id=media_id,
+        )
+    )
+    return source
+
+
+@pytest.mark.parametrize("mode", ["storage", "episodes"])
+def test_overwritten_library_hardlink_advances_past_duplicate_history(setup, db, mode):
+    SubscribeOper().update(setup.sid, {"start_episode": 183, "total_episode": 187})
+    first, second = setup.add(183), setup.add(184)
+    unwatched = setup.add(185, watched=False)
+    old = setup.download / first.name
+    current = add_history_version(db, setup, first, "current", episode="E183")
+    # 旧记录既可能早于当前版本，也可能因重扫在之后进入历史。
+    stale = add_history_version(db, setup, first, "late-history", episode="E183")
+    first.unlink()
+    os.link(current, first)
+    setup.config.update(trigger_mode=mode, episode_threshold=1)
+
+    report = setup.run()
+
+    assert report["removed"] == 2 and setup.get().start_episode == 185
+    assert not first.exists() and not second.exists() and unwatched.exists()
+    assert old.read_bytes() == b"sample" and current.read_bytes() == b"current"
+    assert stale.read_bytes() == b"late-history"
+    assert len(list(setup.host.records(setup.get()))) == 5
+    if mode == "episodes":
+        assert report["rows"][0]["episode_count"] == 3
+
+
+@pytest.mark.parametrize("conflict", ["no-hardlink", "two-hardlinks", "different-episode", "different-media"])
+def test_duplicate_history_stays_blocked_when_current_source_is_uncertain(setup, db, conflict):
+    target = setup.add(1)
+    source = add_history_version(
+        db,
+        setup,
+        target,
+        "alternate",
+        episode="E02" if conflict == "different-episode" else "E01",
+        media_id="926" if conflict == "different-media" else "925",
+    )
+    if conflict == "no-hardlink":
+        target.unlink()
+        target.write_bytes(b"copy")
+    elif conflict == "two-hardlinks":
+        source.unlink()
+        os.link(target, source)
+    report = setup.run()
+    assert report["removed"] == 0 and setup.get().start_episode == 1 and target.exists()
+    assert report["rows"][0]["note"]
+
+
+def test_duplicate_hardlink_source_is_rechecked_before_removal(setup, db, monkeypatch):
+    target = setup.add(1)
+    current = add_history_version(db, setup, target, "current")
+    target.unlink()
+    os.link(current, target)
+    advance = setup.host.advance
+
+    def change_source(sub, next_episode):
+        advance(sub, next_episode)
+        current.unlink()
+        current.write_bytes(b"replaced source")
+
+    monkeypatch.setattr(setup.host, "advance", change_source)
+
+    report = setup.run()
+
+    assert report["removed"] == 0 and setup.get().start_episode == 2
+    assert report["rows"][0]["files"][0]["status"] == "等待重新核验"
+    assert target.read_bytes() == b"current" and current.read_bytes() == b"replaced source"

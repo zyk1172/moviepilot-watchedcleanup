@@ -146,6 +146,30 @@ def fingerprint(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
 
 
+def hard_link_sources(dest, sources):
+    """用当前目录项的设备号与 inode 确认原件，拒绝符号链接和同一目录项的别名。"""
+    target = absolute(dest)
+    matched = set()
+    with directory(target.parent) as target_fd:
+        item = os.stat(target.name, dir_fd=target_fd, follow_symlinks=False)
+        if not stat.S_ISREG(item.st_mode) or item.st_nlink < 2:
+            return matched
+        for source_path in sources:
+            try:
+                source = absolute(source_path)
+                with directory(source.parent) as source_fd:
+                    src = os.stat(source.name, dir_fd=source_fd, follow_symlinks=False)
+                    same_entry = source.name == target.name and os.path.samestat(
+                        os.fstat(source_fd), os.fstat(target_fd)
+                    )
+                    if stat.S_ISREG(src.st_mode) and os.path.samestat(src, item) and not same_entry:
+                        matched.add(source_path)
+            except Blocked, OSError:
+                # 已移除或不可访问的历史原件不能作为证据。
+                continue
+    return matched
+
+
 def inspect_file(record, mounts, downloads, *, expected=None, remove=False):
     """删除前重新打开父目录，核实卷、文件身份和原件边界。"""
     path = absolute(record.dest)
