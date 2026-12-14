@@ -16,7 +16,7 @@ from app.db.models.downloadhistory import DownloadFiles, DownloadHistory
 from app.db.models.subscribe import Subscribe
 from app.db.models.transferhistory import TransferHistory
 from app.db.oper.subscribe import SubscribeOper
-from app.plugins.watchedcleanup import WatchedCleanup, engine, moviepilot, storage
+from app.plugins.watchedcleanup import WatchedCleanup, engine, moviepilot, storage, views
 from app.plugins.watchedcleanup.engine import Cleanup, Journal
 from app.plugins.watchedcleanup.evidence import selection
 from app.plugins.watchedcleanup.moviepilot import MoviePilot
@@ -932,6 +932,47 @@ def torrent_manifest(setup, monkeypatch, videos, *, paths=None):
         lambda key, *, downloader: [NS(name=path) for path in videos.get(key, [])],
     )
     return videos
+
+
+def test_library_gap_explains_watched_episodes_retained_after_it(setup, monkeypatch, ui_nodes):
+    first = setup.add(1)
+    later = setup.add(3)
+    unwatched = setup.add(4, watched=False)
+    monkeypatch.setattr(setup.host, "subscriptions", lambda: [replace(setup.get(), note=[2])])
+
+    report = setup.run(manual=True)
+    row = report["rows"][0]
+    assert report["planned"] == 1 and row["new"] == 2, report
+    assert row["boundary"] == "gap" and "其后有 1 集" in row["note"]
+    assert "MP 的订阅进度仍记为已下载" in row["note"]
+    assert {"可清理 1 集", "订阅缺集"} <= {node["text"] for node in ui_nodes([views.series_panel(report, row)])}
+    assert row["error"] == "" and setup.get().start_episode == 1
+    assert first.exists() and later.exists() and unwatched.exists()
+
+
+def test_next_episode_outside_current_library_waits_for_organization(setup):
+    first = setup.add(1)
+
+    report = setup.run(manual=True)
+    row = report["rows"][0]
+    assert report["planned"] == 1 and row["new"] == 2, report
+    assert row["boundary"] == "waiting" and "E02 起暂无" in row["note"]
+    assert row["error"] == "" and first.exists()
+
+
+@pytest.mark.parametrize("organized", [False, True])
+def test_empty_plex_show_is_waiting_only_without_organized_episodes(setup, organized):
+    if organized:
+        setup.add(1)
+    setup.plex.library.search = lambda **kwargs: []
+
+    report = setup.run(manual=True)
+    row = report["rows"][0]
+    assert report["planned"] == 0 and row["new"] == setup.get().start_episode == 1, report
+    if organized:
+        assert row["error"] == "Plex 当前媒体库没有这部剧"
+    else:
+        assert row["error"] == "" and row["boundary"] == "waiting"
 
 
 def plex_history(setup, **event_overrides):

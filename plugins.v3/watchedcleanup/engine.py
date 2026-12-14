@@ -10,7 +10,7 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from .evidence import Record, current_record, digest, eligible, folder, match_group, selection
+from .evidence import PlexShowMissing, Record, current_record, digest, eligible, folder, match_group, selection
 from .moviepilot import TorrentInventory
 from .storage import Blocked, directory, disk_rows, inspect_file, measure, volumes
 
@@ -225,8 +225,15 @@ class Cleanup:
         return len(episodes)
 
     def plan(self, sub, row, records):
-        entries, owners = self.plex.season(sub)
-        first = sub.start_episode or 1
+        start = sub.start_episode or 1
+        first = start
+        organized = [record for matches in records.values() for record in matches if record.last >= start]
+        try:
+            entries, owners = self.plex.season(sub)
+        except PlexShowMissing:
+            if organized:
+                raise
+            entries, owners = {}, {}
         tasks = []
         inventories = TorrentInventory()
         while not sub.total_episode or first <= sub.total_episode:
@@ -238,7 +245,13 @@ class Cleanup:
                     stamp, links, volume = inspect_file(record, self.mounts, self.downloads)
                     history = None
                 else:
-                    record = self.missing_record(first, records, owners)
+                    matches = [record for record in organized if record.first <= first <= record.last]
+                    if not matches:
+                        self.report_gap(sub, row, first, entries, organized)
+                        break
+                    if len(matches) != 1 or matches[0].first != matches[0].last or owners.get(matches[0].dest):
+                        raise Blocked("Plex 分集缺失，无法确认唯一的已整理单集")
+                    record = matches[0]
                     stamp, links, volume = inspect_file(record, self.mounts, self.downloads, absent=True)
                     history = self.plex.watched_history(sub, record)
                     group = []
@@ -269,7 +282,6 @@ class Cleanup:
             )
             first = record.last + 1
         tasks, packs = self.keep_complete_packs(tasks, row, inventories.manifests)
-        start = sub.start_episode or 1
         return {
             "old": start,
             "new": tasks[-1]["record"]["last"] + 1 if tasks else start,
@@ -279,11 +291,20 @@ class Cleanup:
         }
 
     @staticmethod
-    def missing_record(episode, records, owners):
-        matches = [r for group in records.values() for r in group if r.first <= episode <= r.last]
-        if len(matches) != 1 or matches[0].first != matches[0].last or owners.get(matches[0].dest):
-            raise Blocked("Plex 分集缺失，无法确认唯一的已整理单集")
-        return matches[0]
+    def report_gap(sub, row, episode, entries, organized):
+        later = [choices for number, choices in entries.items() if number > episode]
+        downloaded = any(str(value).isdecimal() and int(value) == episode for value in sub.note or [])
+        if not downloaded and not later and not any(record.last > episode for record in organized):
+            row["boundary"] = "waiting"
+            row["note"] = f"E{episode:02} 起暂无 Plex 分集或 MP 整理记录，等待入库。"
+            return
+        row["boundary"] = "gap"
+        watched = sum(len(choices) == 1 and choices[0]["watched"] for choices in later)
+        row["note"] = f"E{episode:02} 在 Plex 与 MP 整理记录中均缺失，起始集停在此处。"
+        if downloaded:
+            row["note"] += "MP 的订阅进度仍记为已下载。"
+        if watched:
+            row["note"] += f"其后有 {watched} 集在 Plex 标记为已看，本轮仍保留。"
 
     def keep_complete_packs(self, tasks, row, inventories):
         """整包需要完全落在可清理的连续区间内，截断时也保留所有跨越截断点的种子。"""
@@ -305,6 +326,7 @@ class Cleanup:
                 row["note"] = f"第 {tasks[cutoff]['record']['first']} 集整包保留：同一种子跨越可清理范围"
         if cutoff < len(tasks):
             row["retained_torrent"] = True
+            row.pop("boundary", None)
         packs = [
             {"torrent": list(torrent), "videos": sorted(inventories[torrent])}
             for torrent, positions in groups.items()

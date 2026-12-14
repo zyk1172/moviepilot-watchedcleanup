@@ -11,6 +11,10 @@ from pathlib import Path
 from .storage import Blocked, absolute, hard_link_sources, translate
 
 
+class PlexShowMissing(Blocked):
+    """Plex 对剧名与来源 ID 都没有返回剧集。"""
+
+
 def digest(values):
     return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
@@ -188,8 +192,10 @@ class PlexEvidence:
         shows = library.search(title=sub.name, libtype="show", includeGuids=1)
         matches = [s for s in shows if show_matches(s, sub)]
         if not matches:
-            shows = library.search(guid=provider(sub), libtype="show", includeGuids=1)
-            matches = [s for s in shows if show_matches(s, sub)]
+            identified = library.search(guid=provider(sub), libtype="show", includeGuids=1)
+            if not shows and not identified:
+                raise PlexShowMissing("Plex 当前媒体库没有这部剧")
+            matches = [s for s in identified if show_matches(s, sub)]
         if len(matches) != 1:
             raise Blocked("Plex 中未找到唯一匹配的剧集来源 ID")
         return matches[0]
