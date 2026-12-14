@@ -985,6 +985,34 @@ def test_missing_episode_history_uses_the_selected_user_identity(setup):
     assert setup.plex.query.call_args.kwargs["params"]["accountID"] == "8"
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_ambiguous_seed_of_absent_episode_cannot_block_or_split_other_packs(setup, db, monkeypatch, shared):
+    missing = setup.add(1, torrent="first-hash")
+    current = setup.add(2, torrent="current-hash")
+    missing.unlink()
+    setup.episodes.pop(0)
+    plex_history(setup)
+    db.add(
+        DownloadFiles(
+            download_hash="stale-hash",
+            downloader="test-downloader",
+            fullpath=str(setup.managed_download / missing.name),
+            savepath=str(setup.managed_download),
+            filepath=missing.name,
+            state=1,
+        )
+    )
+    names = [missing.name, current.name] if shared else [current.name]
+    torrent_manifest(setup, monkeypatch, {"current-hash": names})
+
+    report = setup.run()
+    assert report["removed"] == (0 if shared else 1), report
+    assert setup.get().start_episode == (2 if shared else 3)
+    assert current.exists() == shared
+    assert (setup.managed_download / missing.name).exists()
+    assert (setup.managed_download / current.name).exists()
+
+
 @pytest.mark.parametrize("case", ["other-account", "old-history", "path-present", "unknown-pack-member"])
 def test_missing_episode_requires_verified_history_absence_and_whole_pack(setup, monkeypatch, case):
     missing, current = setup.add(1, torrent="batch"), setup.add(2, torrent="batch")
