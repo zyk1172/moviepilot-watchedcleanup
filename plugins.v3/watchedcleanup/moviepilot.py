@@ -1,6 +1,7 @@
 """MoviePilot V3 接入。只读整理历史，订阅变更复用宿主事务与事件。"""
 
 from asyncio import run_coroutine_threadsafe
+from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
@@ -22,6 +23,14 @@ from app.sdk.services import MediaServerHelper
 
 from .evidence import PlexEvidence, current_record, eligible, record_for, snapshot
 from .storage import VIDEO, Blocked, absolute, mappings
+
+
+class TorrentInventory:
+    """一次计划或复核中下载器返回的清单和内容路径。"""
+
+    def __init__(self):
+        self.manifests = {}
+        self.by_path = None
 
 
 class MoviePilot:
@@ -125,9 +134,9 @@ class MoviePilot:
         """确认种子清单包含实际原件，错配的整理哈希不能把不同种子归成一包。"""
 
         def inventory(torrent):
-            if torrent not in inventories:
-                inventories[torrent] = self.torrent_videos(torrent)
-            return inventories[torrent]
+            if torrent not in inventories.manifests:
+                inventories.manifests[torrent] = self.torrent_videos(torrent)
+            return inventories.manifests[torrent]
 
         torrent = self.torrent_for(record, downloads)
         if not torrent or record.src in inventory(torrent):
@@ -157,9 +166,40 @@ class MoviePilot:
             try:
                 if record.src in inventory(candidate):
                     return candidate
-            except (Blocked, OSError) as exc:
-                raise Blocked(f"无法核实正确种子的完整清单（{exc}）") from None
+            except Blocked, OSError:
+                # 旧下载历史可能只记录了另一个版本，继续核对下载器的当前内容路径。
+                pass
+
+        candidates = self.torrents_by_source(record.src, inventories) - {torrent}
+        try:
+            matching = [candidate for candidate in sorted(candidates) if record.src in inventory(candidate)]
+        except Blocked as exc:
+            raise Blocked(f"无法核实正确种子的完整清单（{exc}）") from None
+        except OSError as exc:
+            raise Blocked(f"无法核实正确种子的完整清单（错误码 {exc.errno}）") from None
+        if len(matching) == 1:
+            return matching[0]
+        if matching:
+            raise Blocked("多个当前种子的完整清单都包含整理原件，无法唯一确认")
         raise Blocked("整理记录的种子不包含当前原件，无法确认正确种子的完整清单")
+
+    def torrents_by_source(self, source, inventories):
+        """以宿主已映射的内容路径缩小候选，清单仍须另行核对。"""
+        if inventories.by_path is None:
+            by_path = defaultdict(set)
+            tasks = self.chain.list_torrents(hashs=None, downloader=None, include_all_tags=True) or []
+            for task in tasks:
+                content = getattr(task, "content_path", None)
+                if task.downloader and task.hash and content:
+                    path = Path(content)
+                    if path.is_absolute() and path != path.parent and ".." not in path.parts:
+                        by_path[path].add((task.downloader, task.hash.lower()))
+            inventories.by_path = by_path
+
+        path = Path(source)
+        return {
+            candidate for parent in (path, *path.parents) for candidate in inventories.by_path.get(parent, ())
+        }
 
     def torrent_videos(self, torrent):
         """实时读取完整的种子文件清单，包括未下载或未整理的分集。"""

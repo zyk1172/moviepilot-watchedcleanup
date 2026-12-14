@@ -908,15 +908,23 @@ def test_duplicate_hardlink_source_is_rechecked_before_removal(setup, db, monkey
     assert target.read_bytes() == b"current" and current.read_bytes() == b"replaced source"
 
 
-def torrent_manifest(setup, monkeypatch, videos):
+def torrent_manifest(setup, monkeypatch, videos, *, paths=None):
+    paths = paths or {}
     instances = {
-        torrent: NS(downloader="test-downloader", hash=torrent, save_path=str(setup.managed_download))
+        torrent: NS(
+            downloader="test-downloader",
+            hash=torrent,
+            save_path=str(setup.managed_download),
+            content_path=paths.get(torrent),
+        )
         for torrent in videos
     }
     monkeypatch.setattr(
         setup.host.chain,
         "list_torrents",
-        lambda *, hashs, downloader, include_all_tags: [instances[key] for key in hashs if key in videos],
+        lambda *, hashs, downloader, include_all_tags: [
+            instances[key] for key in (hashs if hashs is not None else instances) if key in videos
+        ],
     )
     monkeypatch.setattr(
         setup.host.chain,
@@ -1062,6 +1070,42 @@ def test_stale_shared_hash_requires_exact_source_in_the_correct_inventory(setup,
     assert bool(report["rows"][0].get("retained_torrent")) != verified
 
 
+@pytest.mark.parametrize("case", ["exact", "missing-manifest", "ambiguous", "unchecked-member"])
+def test_live_content_path_only_identifies_candidates_for_a_complete_seed(setup, db, monkeypatch, case):
+    first = setup.add(1, torrent="wrong-hash")
+    second = setup.add(2, torrent="wrong-hash")
+    db.add(
+        DownloadHistory(
+            type="电视剧",
+            media_source="themoviedb",
+            media_id="925",
+            title="星海",
+            seasons="S01",
+            episodes="E02",
+            path=str(setup.managed_download),
+            downloader="test-downloader",
+            download_hash="unavailable-old-release",
+        )
+    )
+    verified = [second.name]
+    if case == "missing-manifest":
+        verified = []
+    if case == "unchecked-member":
+        verified.append("S01E03.mkv")
+    files = {"wrong-hash": [first.name], "current": verified, "another": ["Other.S01E02.mkv"]}
+    if case == "ambiguous":
+        files["another"] = [second.name]
+    folder = str(setup.managed_download)
+    torrent_manifest(setup, monkeypatch, files, paths={"current": folder, "another": folder})
+
+    report = setup.run()
+    can_remove = case == "exact"
+    assert report["removed"] == (2 if can_remove else 1), report
+    assert setup.get().start_episode == (3 if can_remove else 2)
+    assert not first.exists() and second.exists() != can_remove
+    assert bool(report["rows"][0].get("retained_torrent")) != can_remove
+
+
 @pytest.mark.parametrize("mode", ["storage", "episodes"])
 def test_torrent_stays_until_all_episodes_are_watched(setup, monkeypatch, mode):
     first = setup.add(1, torrent="pack-a")
@@ -1173,6 +1217,9 @@ def test_migrated_torrent_requires_unique_hash_and_complete_local_manifest(setup
         matches.append(NS(downloader="other-downloader", hash="pack-a", save_path=str(setup.managed_download)))
 
     def list_torrents(*, hashs, downloader, include_all_tags):
+        if hashs is None:
+            assert case == "different-path" and downloader is None and include_all_tags
+            return matches
         assert hashs == ["pack-a"] and include_all_tags
         return [] if downloader == "test-downloader" else matches
 
