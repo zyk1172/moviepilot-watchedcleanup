@@ -38,7 +38,7 @@ class WatchedCleanup(_PluginBase):
     plugin_name = "已看剧集清理"
     plugin_desc = "按磁盘使用率和 Plex 已看状态推进订阅起始集，清理媒体库中的连续已看剧集。"
     plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.2.4"
+    plugin_version = "1.2.5"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"

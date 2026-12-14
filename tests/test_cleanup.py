@@ -439,9 +439,9 @@ def test_user_switch_and_wrong_identity(setup):
         choose_user(setup.plex, "viewer")
     selected = NS(machineIdentifier=setup.plex.machineIdentifier, _token="viewer-test")
     setup.plex.switchUser = lambda _: selected
-    assert choose_user(setup.plex, "2") is selected
-    assert choose_user(setup.plex, "admin") is setup.plex
-    assert choose_user(setup.plex, "") is setup.plex
+    assert choose_user(setup.plex, "2") == (selected, account.users()[0])
+    assert choose_user(setup.plex, "admin") == (setup.plex, account)
+    assert choose_user(setup.plex, "") == (setup.plex, None)
 
 
 def test_changed_watch_state_before_update(setup):
@@ -945,6 +945,7 @@ def plex_history(setup, **event_overrides):
     )
     ET.SubElement(page, "Video", event | event_overrides)
     setup.plex.query = Mock(return_value=page)
+    setup.plex.library.sectionByID = {5: setup.section}.__getitem__
 
 
 def test_missing_episode_with_same_account_history_can_advance(setup, monkeypatch):
@@ -965,6 +966,23 @@ def test_missing_episode_with_same_account_history_can_advance(setup, monkeypatc
     assert not report["errors"] and not report["rows"][0]["error"], report
     assert not current.exists()
     assert all((setup.managed_download / item.name).exists() for item in (missing, current))
+
+
+def test_missing_episode_history_uses_the_selected_user_identity(setup):
+    missing = setup.add(1)
+    missing.unlink()
+    setup.episodes.clear()
+    plex_history(setup, accountID="8")
+    user = NS(id=900, title="other", username="", get_token=lambda _: "switched-token")
+    account = NS(id=100, title="viewer", username="viewer", users=lambda: [user])
+    switched = NS(machineIdentifier="test", _token="switched-token", library=setup.plex.library)
+    setup.plex.myPlexAccount = lambda: account
+    setup.plex.switchUser = lambda _: switched
+    setup.config["user"] = "900"
+
+    check = setup.run(manual=True)
+    assert check["rows"][0]["new"] == 2 and check["planned"] == 0, check
+    assert setup.plex.query.call_args.kwargs["params"]["accountID"] == "8"
 
 
 @pytest.mark.parametrize("case", ["other-account", "old-history", "path-present", "unknown-pack-member"])

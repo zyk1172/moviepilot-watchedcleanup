@@ -134,7 +134,7 @@ def current_record(records):
 def choose_user(base, name):
     """用户切换失败时不能把当前连接账号当作替代用户。"""
     if not name:
-        return base
+        return base, None
     account = base.myPlexAccount()
 
     def matches(user):
@@ -146,7 +146,7 @@ def choose_user(base, name):
     if len(users) != 1:
         raise Blocked("指定的 Plex 用户不存在或不唯一")
     if users[0] is account:
-        return base
+        return base, account
     # PlexAPI 在共享令牌为空时可能使用默认配置，必须验证切换结果。
     token = users[0].get_token(base.machineIdentifier)
     if not token or token == base._token:
@@ -154,7 +154,7 @@ def choose_user(base, name):
     client = base.switchUser(users[0])
     if client.machineIdentifier != base.machineIdentifier or client._token != token:
         raise Blocked("Plex 用户身份校验失败")
-    return client
+    return client, users[0]
 
 
 def provider(sub):
@@ -173,7 +173,7 @@ class PlexEvidence:
         if not base or not base.machineIdentifier:
             raise Blocked("Plex 连接不可用")
         self.base = base
-        self.client = choose_user(base, name)
+        self.client, self.account = choose_user(base, name)
         self.rules = rules
         self.identity = digest([base.machineIdentifier, name, self.client._token])
 
@@ -249,14 +249,16 @@ class PlexEvidence:
                 if (value := getattr(account, key, None))
             }
 
-        identities = names(self.client.myPlexAccount())
+        identities = names(self.account if self.account is not None else self.base.myPlexAccount())
         accounts = [str(account.id) for account in self.base.systemAccounts() if names(account) & identities]
         if len(accounts) != 1 or not accounts[0].isdigit():
             raise Blocked("无法确认 Plex 观看历史属于当前账号")
         account = accounts[0]
         show = self.find_show(sub)
         section_id = str(show.librarySectionID)
-        section = self.client.library.sectionByID(section_id)
+        if not section_id.isdigit():
+            raise Blocked("Plex 媒体库编号缺失，无法核对观看历史")
+        section = self.client.library.sectionByID(int(section_id))
         same_title = [
             str(item.ratingKey)
             for item in section.search(title=show.title, libtype="show")
