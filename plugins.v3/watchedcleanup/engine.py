@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .evidence import Record, current_record, digest, eligible, folder, match_group, selection
+from .moviepilot import TorrentInventory
 from .storage import Blocked, directory, disk_rows, inspect_file, measure, volumes
 
 PROGRESS_FAILURE = "订阅进度刷新失败 "
@@ -227,7 +228,7 @@ class Cleanup:
         entries, owners = self.plex.season(sub)
         first = sub.start_episode or 1
         tasks = []
-        inventories = {}
+        inventories = TorrentInventory()
         while not sub.total_episode or first <= sub.total_episode:
             try:
                 if entries.get(first):
@@ -267,7 +268,7 @@ class Cleanup:
                 }
             )
             first = record.last + 1
-        tasks, packs = self.keep_complete_packs(tasks, row, inventories)
+        tasks, packs = self.keep_complete_packs(tasks, row, inventories.manifests)
         start = sub.start_episode or 1
         return {
             "old": start,
@@ -315,7 +316,7 @@ class Cleanup:
         """复核所有会移除文件的种子，以及参与这些整包核验的缺失分集。"""
         packs = {tuple(pack["torrent"]): set(pack["videos"]) for pack in plan.get("packs", [])}
         pending_torrents = set()
-        inventories = {}
+        inventories = TorrentInventory()
         for task in plan["tasks"]:
             record = Record(**task["record"])
             expected = tuple(task.get("torrent") or ()) or None
@@ -332,7 +333,7 @@ class Cleanup:
                     raise Blocked("源文件缺少完整的种子清单核验记录")
                 pending_torrents.add(current)
         for torrent in pending_torrents:
-            if packs.get(torrent) != inventories.get(torrent):
+            if packs.get(torrent) != inventories.manifests.get(torrent):
                 raise Blocked("种子文件清单已变化，整包保留")
 
     def current(self, sub, start):
