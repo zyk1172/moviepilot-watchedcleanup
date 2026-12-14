@@ -33,7 +33,7 @@ from .storage import disk_rows, volumes
 
 
 class WatchedCleanup(_PluginBase):
-    """定时检查触发条件，推进订阅并移除连续已看分集。"""
+    """定时检查触发条件，按同季观看进度推进订阅并移除符合条件的文件。"""
 
     plugin_name = "已看剧集清理"
     plugin_desc = "按存储或在库集数条件，依据 Plex 已看进度推进订阅并清理媒体库剧集。"
