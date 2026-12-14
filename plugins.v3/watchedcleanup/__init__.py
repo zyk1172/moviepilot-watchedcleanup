@@ -36,7 +36,7 @@ class WatchedCleanup(_PluginBase):
     """定时检查触发条件，推进订阅并移除连续已看分集。"""
 
     plugin_name = "已看剧集清理"
-    plugin_desc = "按磁盘使用率和 Plex 已看状态推进订阅起始集，清理媒体库中的连续已看剧集。"
+    plugin_desc = "按存储或在库集数条件，依据 Plex 已看进度推进订阅并清理媒体库剧集。"
     plugin_icon = "watchedcleanup.png"
     plugin_version = "1.2.8"
     plugin_author = "zyk1172"

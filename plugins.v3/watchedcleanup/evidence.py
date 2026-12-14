@@ -187,7 +187,7 @@ class PlexEvidence:
             raise Blocked("无法确认 Plex 活动会话")
         return {str(item.ratingKey) for item in sessions}
 
-    def find_show(self, sub):
+    def find_shows(self, sub):
         library = self.client.library
         shows = library.search(title=sub.name, libtype="show", includeGuids=1)
         matches = [s for s in shows if show_matches(s, sub)]
@@ -196,19 +196,19 @@ class PlexEvidence:
             if not shows and not identified:
                 raise PlexShowMissing("Plex 当前媒体库没有这部剧")
             matches = [s for s in identified if show_matches(s, sub)]
-        if len(matches) != 1:
+        if not matches:
             raise Blocked("Plex 中未找到唯一匹配的剧集来源 ID")
-        return matches[0]
+        return {int(show.ratingKey): show for show in matches}.values()
+
+    def find_show(self, sub):
+        shows = self.find_shows(sub)
+        if len(shows) != 1:
+            raise Blocked("Plex 中存在多个同来源剧集，无法唯一关联缺失分集的历史")
+        return next(iter(shows))
 
     def _episode(self, item, playing):
         paths = [part.file for part in item.iterParts()]
-        ok = (
-            item.type == "episode"
-            and item.isPlayed is True
-            and str(item.ratingKey) not in playing
-            and len(paths) == 1
-            and bool(paths[0])
-        )
+        ok = item.type == "episode" and item.isPlayed is True and str(item.ratingKey) not in playing
         return {
             "id": int(item.ratingKey),
             "parent": int(item.grandparentRatingKey),
@@ -220,25 +220,22 @@ class PlexEvidence:
         }
 
     def season(self, sub):
-        show = self.find_show(sub)
         playing = self.playing()
         entries = defaultdict(list)
         owners = defaultdict(set)
-        for item in show.episodes():
-            if not item.index:
-                continue
-            if item.parentIndex != sub.season:
+        for show in self.find_shows(sub):
+            for item in show.episodes():
+                if not item.index:
+                    continue
                 for part in item.iterParts():
                     if part.file:
                         owners[translate(part.file, self.rules)].add((item.parentIndex, item.index))
-                continue
-            entry = self._episode(item, playing)
-            if entry["parent"] != int(show.ratingKey):
-                raise Blocked("Plex 分集指向其他剧集")
-            for part in item.iterParts():
-                if part.file:
-                    owners[translate(part.file, self.rules)].add((item.parentIndex, item.index))
-            entries[item.index].append(entry)
+                if item.parentIndex == sub.season:
+                    entry = self._episode(item, playing)
+                    entry["playing"] = str(item.ratingKey) in playing
+                    if entry["parent"] != int(show.ratingKey):
+                        raise Blocked("Plex 分集指向其他剧集")
+                    entries[item.index].append(entry)
         return entries, owners
 
     def watched_history(self, sub, record):
@@ -330,43 +327,36 @@ class PlexEvidence:
             if self._episode(item, playing) != expected or not expected["watched"]:
                 raise Blocked("观看状态、播放会话或 Plex 文件已变化")
 
+    def verify_watch(self, sub, watch, *, first=None, last=None, episode_ids=()):
+        """使用同季的已看进度作为证据，播放中的任何版本仍受保护。"""
+        sessions = self.base.sessions()
+        if sessions is None:
+            raise Blocked("无法确认 Plex 活动会话")
+        show = self.client.fetchItem(watch["parent"])
+        item = self.client.fetchItem(watch["id"])
+        if (
+            not show_matches(show, sub)
+            or item.type != "episode"
+            or item.parentIndex != sub.season
+            or int(item.grandparentRatingKey) != watch["parent"]
+            or item.index != watch["episode"]
+            or item.isPlayed is not True
+        ):
+            raise Blocked("Plex 已看进度已改变")
+        if first is not None and any(
+            str(session.ratingKey) in episode_ids
+            or (
+                str(getattr(session, "grandparentRatingKey", "")) == str(watch["parent"])
+                and getattr(session, "parentIndex", None) == sub.season
+                and first <= (getattr(session, "index", None) or 0) <= last
+            )
+            for session in sessions
+        ):
+            raise Blocked("Plex 仍有该范围的播放会话")
+
     def refresh(self, folders):
         for section, folder in sorted(folders):
             self.base.library.sectionByID(section).update(path=folder)
-
-
-def match_group(sub, first, entries, owners, records, rules, roots):
-    """一文件多集须由 MP、Plex 同时证明覆盖集合，不能拆分。"""
-    episode = entries.get(first, [])
-    if len(episode) != 1 or not episode[0]["watched"]:
-        raise Blocked(f"第 {first} 集未看完、播放中、缺失或版本不唯一")
-    dest = translate(episode[0]["path"], rules)
-    candidates = records.get(dest, [])
-    if not candidates and not any(Path(dest).is_relative_to(root) for root in roots):
-        raise Blocked(f"第 {first} 集的 Plex 文件路径不在所选媒体库，请核对路径映射。映射后的路径为 {dest}")
-    try:
-        record = current_record(candidates)
-    except Blocked as exc:
-        raise Blocked(f"第 {first} 集：{exc}") from exc
-    if record.first != first:
-        raise Blocked(f"第 {first} 集与 MP 整理记录的起始集不符")
-    if sub.total_episode and record.last > sub.total_episode:
-        raise Blocked("文件包含超出订阅范围的剧集")
-    expected = {(sub.season, i) for i in range(first, record.last + 1)}
-    if owners[dest] != expected:
-        raise Blocked("合并文件的季集范围不一致")
-    group = []
-    for number in range(first, record.last + 1):
-        choices = entries.get(number, [])
-        if (
-            len(choices) != 1
-            or not choices[0]["watched"]
-            or not choices[0]["section"]
-            or translate(choices[0]["path"], rules) != dest
-        ):
-            raise Blocked("合并文件包含未看、播放中或无法确认的剧集")
-        group.append(choices[0])
-    return record, group
 
 
 def folder(entry):

@@ -10,11 +10,15 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from .evidence import PlexShowMissing, Record, current_record, digest, eligible, folder, match_group, selection
+from .evidence import PlexShowMissing, Record, current_record, digest, eligible, folder, selection
 from .moviepilot import TorrentInventory
-from .storage import Blocked, directory, disk_rows, inspect_file, measure, volumes
+from .storage import Blocked, directory, disk_rows, inspect_file, measure, translate, volumes
 
 PROGRESS_FAILURE = "订阅进度刷新失败 "
+
+
+class PackRetained(Blocked):
+    pass
 
 
 def reason(error):
@@ -226,113 +230,186 @@ class Cleanup:
 
     def plan(self, sub, row, records):
         start = sub.start_episode or 1
-        first = start
-        organized = [record for matches in records.values() for record in matches if record.last >= start]
+        by_episode = defaultdict(set)
+        present = set()
+        for path, matches in records.items():
+            target = Path(path)
+            if any(target.is_relative_to(root) for root in self.roots) and target.is_file():
+                present.add(path)
+            for record in matches:
+                for number in range(max(start, record.first), record.last + 1):
+                    by_episode[number].add(path)
+        row["library_count"] = sum(bool(paths & present) for paths in by_episode.values())
         try:
             entries, owners = self.plex.season(sub)
         except PlexShowMissing:
-            if organized:
+            if by_episode:
                 raise
             entries, owners = {}, {}
-        tasks = []
+        watched = [entry for episode in entries.values() for entry in episode if entry["watched"]]
+        watch = max(watched, key=lambda entry: (entry["episode"], entry["id"]), default=None)
+        frontier = watch["episode"] if watch else 0
+        if sub.total_episode:
+            frontier = min(frontier, sub.total_episode)
+        if frontier >= start:
+            row["watched_through"] = frontier
+            watch = {name: watch[name] for name in ("id", "parent", "episode")}
+        else:
+            watch = None
+
+        tasks, included = [], set()
         inventories = TorrentInventory()
+        first = start
         while not sub.total_episode or first <= sub.total_episode:
-            try:
-                if entries.get(first):
-                    record, group = match_group(
-                        sub, first, entries, owners, records, self.plex.rules, self.roots
-                    )
-                    stamp, links, volume = inspect_file(record, self.mounts, self.downloads)
-                    history = None
+            choices = entries.get(first, [])
+            paths = by_episode.get(first, set())
+            if first > frontier and (choices or not paths):
+                if choices:
+                    row["note"] = f"E{first:02} 尚未看完或正在播放。"
                 else:
-                    matches = [record for record in organized if record.first <= first <= record.last]
-                    if not matches:
-                        self.report_gap(sub, row, first, entries, organized)
-                        break
-                    if len(matches) != 1 or matches[0].first != matches[0].last or owners.get(matches[0].dest):
-                        raise Blocked("Plex 分集缺失，无法确认唯一的已整理单集")
-                    record = matches[0]
-                    stamp, links, volume = inspect_file(record, self.mounts, self.downloads, absent=True)
-                    history = self.plex.watched_history(sub, record)
-                    group = []
-                self.host.check_record(sub, record)
-            except (Blocked, OSError) as exc:
-                row["note"] = reason(exc) if entries.get(first) else f"E{first:02}：{reason(exc)}"
+                    self.report_gap(sub, row, first, entries, by_episode)
                 break
+            batch = []
             try:
-                torrent = self.host.verified_torrent(sub, record, self.downloads, inventories)
+                if any(entry["playing"] for entry in choices):
+                    raise Blocked("Plex 仍有该集的播放会话")
+                if first <= frontier and choices and not paths:
+                    self.check_unrecorded(first, choices)
+                for path in sorted(paths - included):
+                    try:
+                        record = current_record(records[path])
+                    except Blocked, FileNotFoundError:
+                        if first > frontier or path in present:
+                            raise
+                        # 缺失文件的旧记录不能证明唯一原件，不能用于核验其他种子的完整清单。
+                        inspect_file(records[path][0], self.mounts, self.downloads, absent=True)
+                        continue
+                    if record.first < start or (sub.total_episode and record.last > sub.total_episode):
+                        raise Blocked("文件包含超出订阅范围的剧集")
+                    if record.last > frontier and (record.first != record.last or choices or len(paths) != 1):
+                        raise Blocked("文件包含尚未核实观看状态的剧集")
+                    batch.append(self.library_task(sub, record, entries, owners, frontier, inventories))
             except (Blocked, OSError) as exc:
-                if not history:
+                row["note"] = f"E{first:02}：{reason(exc)}"
+                if isinstance(exc, PackRetained):
                     row["retained_torrent"] = True
-                    row["note"] = f"第 {first} 集整包保留：{reason(exc)}"
-                    break
-                # 库文件已经缺失，无需按种子删除。归属不明时，不用它补足其他文件的整包证据。
-                torrent = None
-            tasks.append(
-                {
-                    "record": asdict(record),
-                    "stamp": stamp,
-                    "links": links,
-                    "root": volume.root,
-                    "mount": list(volume.identity),
-                    "group": group,
-                    "history": history,
-                    "torrent": list(torrent) if torrent else None,
-                }
-            )
-            first = record.last + 1
-        tasks, packs = self.keep_complete_packs(tasks, row, inventories.manifests)
+                break
+            tasks.extend(batch)
+            included.update(task["record"]["dest"] for task in batch)
+            first += 1
+
+        tasks, packs, first = self.keep_complete_packs(tasks, row, inventories.manifests, first)
+        if watch:
+            # 保留已看依据对应的库文件至最后，避免 Plex 自动扫描让剩余操作失去进度依据。
+            tasks.sort(key=lambda task: any(entry["id"] == watch["id"] for entry in task["group"]))
         return {
             "old": start,
-            "new": tasks[-1]["record"]["last"] + 1 if tasks else start,
+            "new": first,
             "scope": self.scope,
+            "watch": watch,
             "tasks": tasks,
             "packs": packs,
         }
 
+    def check_unrecorded(self, episode, choices):
+        for entry in choices:
+            if not entry["path"]:
+                continue
+            dest = Path(translate(entry["path"], self.plex.rules))
+            if not any(dest.is_relative_to(root) for root in self.roots):
+                raise Blocked(f"Plex 文件路径不在所选媒体库。映射后的路径为 {dest}")
+            if dest.is_file():
+                raise Blocked(f"找不到 E{episode:02} 在库文件的 MP 整理记录")
+
+    def library_task(self, sub, record, entries, owners, frontier, inventories):
+        episode_set = set(range(record.first, record.last + 1))
+        choices = [entry for number in episode_set for entry in entries.get(number, [])]
+        if any(entry["playing"] for entry in choices):
+            raise Blocked("Plex 仍有该范围的播放会话")
+        if owners.get(record.dest, set()) - {(sub.season, number) for number in episode_set}:
+            raise Blocked("Plex 与 MP 对库文件的季集归属不一致")
+        history = None
+        absent = False
+        if record.first > frontier:
+            if owners.get(record.dest):
+                raise Blocked("Plex 仍有该库文件的分集条目")
+            stamp, links, volume = inspect_file(record, self.mounts, self.downloads, absent=True)
+            history = self.plex.watched_history(sub, record)
+            absent = True
+        else:
+            try:
+                stamp, links, volume = inspect_file(record, self.mounts, self.downloads)
+            except FileNotFoundError:
+                stamp, links, volume = inspect_file(record, self.mounts, self.downloads, absent=True)
+                absent = True
+        self.host.check_record(sub, record)
+        try:
+            torrent = self.host.verified_torrent(sub, record, self.downloads, inventories)
+        except (Blocked, OSError) as exc:
+            if not absent:
+                raise PackRetained(f"整包保留：{reason(exc)}") from None
+            torrent = None
+        return {
+            "record": asdict(record),
+            "stamp": stamp,
+            "links": links,
+            "root": volume.root,
+            "mount": list(volume.identity),
+            "group": [
+                entry
+                for entry in choices
+                if entry["path"] and translate(entry["path"], self.plex.rules) == record.dest
+            ],
+            "episode_ids": sorted({str(entry["id"]) for entry in choices}),
+            "history": history,
+            "absent": absent,
+            "torrent": list(torrent) if torrent else None,
+        }
+
     @staticmethod
-    def report_gap(sub, row, episode, entries, organized):
+    def report_gap(sub, row, episode, entries, by_episode):
         later = [choices for number, choices in entries.items() if number > episode]
         downloaded = any(str(value).isdecimal() and int(value) == episode for value in sub.note or [])
-        if not downloaded and not later and not any(record.last > episode for record in organized):
+        if not downloaded and not later and not any(number > episode for number in by_episode):
             row["boundary"] = "waiting"
             row["note"] = f"E{episode:02} 起暂无 Plex 分集或 MP 整理记录，等待入库。"
             return
         row["boundary"] = "gap"
-        watched = sum(len(choices) == 1 and choices[0]["watched"] for choices in later)
         row["note"] = f"E{episode:02} 在 Plex 与 MP 整理记录中均缺失，起始集停在此处。"
         if downloaded:
             row["note"] += "MP 的订阅进度仍记为已下载。"
-        if watched:
-            row["note"] += f"其后有 {watched} 集在 Plex 标记为已看，本轮仍保留。"
 
-    def keep_complete_packs(self, tasks, row, inventories):
-        """整包需要完全落在可清理的连续区间内，截断时也保留所有跨越截断点的种子。"""
+    def keep_complete_packs(self, tasks, row, inventories, cutoff):
+        """保留清理边界之外的整个视频文件和种子。"""
         groups = defaultdict(list)
-        for index, task in enumerate(tasks):
+        for task in tasks:
             if task["torrent"]:
-                groups[tuple(task["torrent"])].append(index)
-        cutoff = len(tasks)
-        for torrent, positions in groups.items():
-            sources = {tasks[index]["record"]["src"] for index in positions}
-            if positions[0] < cutoff and inventories[torrent] != sources:
-                cutoff = positions[0]
-                row["note"] = (
-                    f"第 {tasks[cutoff]['record']['first']} 集整包保留：种子内仍有未看完或尚未核实的分集"
-                )
-        for positions in reversed(list(groups.values())):
-            if positions[0] < cutoff <= positions[-1]:
-                cutoff = positions[0]
-                row["note"] = f"第 {tasks[cutoff]['record']['first']} 集整包保留：同一种子跨越可清理范围"
-        if cutoff < len(tasks):
+                groups[tuple(task["torrent"])].append(task)
+        initial = cutoff
+        for torrent, members in groups.items():
+            first = min(task["record"]["first"] for task in members)
+            if first < cutoff and inventories[torrent] != {task["record"]["src"] for task in members}:
+                cutoff = first
+                row["note"] = f"E{cutoff:02} 整包保留：种子内仍有未看完或尚未核实的分集。"
+        spans = [(task["record"]["first"], task["record"]["last"]) for task in tasks]
+        spans.extend(
+            (min(task["record"]["first"] for task in members), max(task["record"]["last"] for task in members))
+            for members in groups.values()
+        )
+        while (
+            earlier := min((first for first, last in spans if first < cutoff <= last), default=cutoff)
+        ) < cutoff:
+            cutoff = earlier
+            row["note"] = f"E{cutoff:02} 整包保留：同一文件或种子跨越可清理范围。"
+        if cutoff < initial:
             row["retained_torrent"] = True
             row.pop("boundary", None)
         packs = [
             {"torrent": list(torrent), "videos": sorted(inventories[torrent])}
-            for torrent, positions in groups.items()
-            if positions[0] < cutoff
+            for torrent, members in groups.items()
+            if all(task["record"]["last"] < cutoff for task in members)
         ]
-        return tasks[:cutoff], packs
+        return [task for task in tasks if task["record"]["last"] < cutoff], packs, cutoff
 
     def verify_packs(self, sub, plan, *, retry=False):
         """复核所有会移除文件的种子，以及参与这些整包核验的缺失分集。"""
@@ -342,7 +419,7 @@ class Cleanup:
         for task in plan["tasks"]:
             record = Record(**task["record"])
             expected = tuple(task.get("torrent") or ()) or None
-            if task.get("history"):
+            if task.get("absent") or task.get("history"):
                 if expected is None:
                     continue
             elif retry and self.already_absent(task, Path(record.dest)):
@@ -368,16 +445,25 @@ class Cleanup:
             raise Blocked("媒体库或下载目录配置已变化")
         return latest
 
-    def check_task(self, sub, task, *, remove=False):
+    def check_task(self, sub, task, *, remove=False, watch=None):
         volume = self.mounts.get(task["root"])
         if not volume or list(volume.identity) != task["mount"]:
             raise Blocked("原存储卷不在本轮清理范围、已卸载或发生变化")
         record = Record(**task["record"])
         if remove:
-            self.plex.verify(sub, task["group"])
+            self.verify_task_watch(sub, task, watch)
             self.current(sub, sub.start_episode or 1)
         self.host.check_record(sub, record)
         inspect_file(record, self.mounts, self.downloads, expected=task["stamp"], remove=remove)
+
+    def verify_task_watch(self, sub, task, watch):
+        if watch:
+            record = task["record"]
+            self.plex.verify_watch(
+                sub, watch, first=record["first"], last=record["last"], episode_ids=task["episode_ids"]
+            )
+        else:
+            self.plex.verify(sub, task["group"])
 
     def check_missing(self, sub, task, entries, owners):
         record = Record(**task["record"])
@@ -416,11 +502,13 @@ class Cleanup:
             self.connect_plex()
             plan = self.plan(sub, row, records)
         row["new"] = plan["new"]
-        if not plan["tasks"]:
+        watch = plan.get("watch")
+        if not plan["tasks"] and row["old"] == row["new"]:
             return
+        planned = set()
         for task in plan["tasks"]:
             item = task["record"]
-            missing = bool(task.get("history"))
+            missing = bool(task.get("absent") or task.get("history"))
             row["files"].append(
                 {
                     "path": item["dest"],
@@ -432,26 +520,33 @@ class Cleanup:
                 }
             )
             if not missing:
-                self.report["planned"] += item["last"] - item["first"] + 1
+                planned.update(range(item["first"], item["last"] + 1))
                 self.report["estimate"] += task["stamp"][2]
+        self.report["planned"] += len(planned)
         if self.preview:
             return
         if not retry:
             self.verify_packs(sub, plan)
-            # 成批复核观看状态，避免在提交前对每集重复请求整部剧及全服会话。
             entries, owners = self.plex.season(sub)
+            if watch:
+                self.plex.verify_watch(sub, watch)
             for task in plan["tasks"]:
                 if task.get("history"):
                     self.check_missing(sub, task, entries, owners)
                     continue
                 record = Record(**task["record"])
-                _, group = match_group(
-                    sub, record.first, entries, owners, {record.dest: [record]}, self.plex.rules, self.roots
-                )
-                if group != task["group"]:
-                    raise Blocked("清理前 Plex 分集信息已改变")
-                self.check_task(sub, task)
-            self.journal.write(key, plan)
+                episode_set = set(range(record.first, record.last + 1))
+                if owners.get(record.dest, set()) - {(sub.season, number) for number in episode_set}:
+                    raise Blocked("清理前 Plex 分集归属已改变")
+                if any(entry["playing"] for number in episode_set for entry in entries.get(number, [])):
+                    raise Blocked("Plex 仍有该范围的播放会话")
+                if task.get("absent"):
+                    self.check_absence(record, task)
+                    self.host.check_record(sub, record)
+                else:
+                    self.check_task(sub, task)
+            if plan["tasks"]:
+                self.journal.write(key, plan)
             self.current(sub, row["old"])
             self.host.advance(sub, plan["new"])
         updated = self.current(sub, plan["new"])
@@ -462,13 +557,14 @@ class Cleanup:
             if task.get("torrent"):
                 unchecked_packs[tuple(task["torrent"])].append(task)
         folders = set()
+        removed = set()
         try:
             for task, item in zip(list(plan["tasks"]), row["files"], strict=True):
                 path = Path(item["path"])
                 try:
                     # 仅在上轮已提交且同一挂载、同一父目录中确实缺失时记作已移除。
-                    if task.get("history"):
-                        if retry:
+                    if task.get("absent") or task.get("history"):
+                        if retry and task.get("history"):
                             entries, owners = self.plex.season(updated)
                             self.check_missing(updated, task, entries, owners)
                         self.check_absence(Record(**task["record"]), task)
@@ -478,16 +574,16 @@ class Cleanup:
                         if task.get("torrent"):
                             siblings = unchecked_packs.pop(tuple(task["torrent"]), [])
                             for sibling in siblings:
-                                if sibling.get("history"):
+                                if sibling.get("absent") or sibling.get("history"):
                                     self.check_absence(Record(**sibling["record"]), sibling)
                                     continue
                                 if retry and self.already_absent(sibling, Path(sibling["record"]["dest"])):
                                     continue
-                                self.plex.verify(updated, sibling["group"])
+                                self.verify_task_watch(updated, sibling, watch)
                                 self.check_task(updated, sibling)
-                        self.check_task(updated, task, remove=True)
+                        self.check_task(updated, task, remove=True, watch=watch)
                         item["status"] = "已移除"
-                        self.report["removed"] += item["last"] - item["first"] + 1
+                        removed.update(range(item["first"], item["last"] + 1))
                         self.report["bytes"] += item["size"]
                     folders.update(folder(entry) for entry in task["group"])
                     plan["tasks"].pop(0)
@@ -496,6 +592,7 @@ class Cleanup:
                     item["status"] = "等待重新核验"
                     raise
         finally:
+            self.report["removed"] += len(removed)
             if folders:
                 try:
                     self.plex.refresh(folders)

@@ -650,8 +650,10 @@ def episode_row(item, preview):
 def series_panel(report, row):
     preview = report["preview"]
     files = row["files"]
-    finished = sum(f["last"] - f["first"] + 1 for f in files if f["status"] == "已移除")
-    cleanable = sum(f["last"] - f["first"] + 1 for f in files if f["status"] != "已看且库文件缺失")
+    finished = len({n for f in files if f["status"] == "已移除" for n in range(f["first"], f["last"] + 1)})
+    cleanable = len(
+        {n for f in files if f["status"] != "已看且库文件缺失" for n in range(f["first"], f["last"] + 1)}
+    )
     boundary = {
         "waiting": ("等待入库", "clock-outline", "secondary"),
         "gap": ("订阅缺集", "playlist-minus", "warning"),
@@ -679,8 +681,12 @@ def series_panel(report, row):
         heading["content"].append(chip("整包保留", "package-variant-closed", "warning"))
     elif boundary and row.get("boundary") == "gap" and status["text"] != boundary[0] and not row["error"]:
         heading["content"].append(chip(*boundary))
-    if "episode_count" in row:
-        heading["content"].append(label(f"在库 {row['episode_count']} 集", "text-caption"))
+    if (count := row.get("episode_count", row.get("library_count"))) is not None:
+        heading["content"].append(label(f"在库 {count} 集", "text-caption"))
+    if row.get("watched_through"):
+        heading["content"].append(
+            chip(f"已看至 E{row['watched_through']:02}", "eye-check-outline", "secondary")
+        )
     if row["new"] != row["old"]:
         action = "已推进" if row.get("committed") else "计划"
         heading["content"].append(label(f"{action} E{row['old']:02} → E{row['new']:02}", "text-caption"))
