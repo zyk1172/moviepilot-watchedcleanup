@@ -248,9 +248,12 @@ class Cleanup:
             try:
                 torrent = self.host.verified_torrent(sub, record, self.downloads, inventories)
             except (Blocked, OSError) as exc:
-                row["retained_torrent"] = True
-                row["note"] = f"第 {first} 集整包保留：{reason(exc)}"
-                break
+                if not history:
+                    row["retained_torrent"] = True
+                    row["note"] = f"第 {first} 集整包保留：{reason(exc)}"
+                    break
+                # 库文件已经缺失，无需按种子删除。归属不明时，不用它补足其他文件的整包证据。
+                torrent = None
             tasks.append(
                 {
                     "record": asdict(record),
@@ -309,16 +312,19 @@ class Cleanup:
         return tasks[:cutoff], packs
 
     def verify_packs(self, sub, plan, *, retry=False):
-        """核对待办里的任务归属，历史待办也必须具备完整的种子证据。"""
+        """复核所有会移除文件的种子，以及参与这些整包核验的缺失分集。"""
         packs = {tuple(pack["torrent"]): set(pack["videos"]) for pack in plan.get("packs", [])}
         pending_torrents = set()
         inventories = {}
         for task in plan["tasks"]:
             record = Record(**task["record"])
-            if retry and not task.get("history") and self.already_absent(task, Path(record.dest)):
+            expected = tuple(task.get("torrent") or ()) or None
+            if task.get("history"):
+                if expected is None:
+                    continue
+            elif retry and self.already_absent(task, Path(record.dest)):
                 continue
             current = self.host.verified_torrent(sub, record, self.downloads, inventories)
-            expected = tuple(task.get("torrent") or ()) or None
             if current != expected:
                 raise Blocked("种子归属已变化或缺少整包核验记录")
             if current is not None:
