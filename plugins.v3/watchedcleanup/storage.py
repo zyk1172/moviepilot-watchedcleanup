@@ -2,7 +2,7 @@
 
 import os
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -182,7 +182,13 @@ def inspect_file(record, mounts, downloads, *, expected=None, remove=False, abse
         raise Blocked("无法区分原件与库文件")
     if measure(volume.root).identity != volume.identity:
         raise Blocked("媒体库挂载已变化")
-    with directory(path.parent) as fd:
+    with ExitStack() as stack:
+        try:
+            fd = stack.enter_context(directory(path.parent))
+        except FileNotFoundError:
+            if absent and measure(volume.root).identity == volume.identity:
+                return None, 0, volume
+            raise
         if os.fstat(fd).st_dev != volume.device:
             raise Blocked("文件目录所在磁盘不符")
         try:

@@ -16,7 +16,7 @@ from app.db.models.downloadhistory import DownloadFiles, DownloadHistory
 from app.db.models.subscribe import Subscribe
 from app.db.models.transferhistory import TransferHistory
 from app.db.oper.subscribe import SubscribeOper
-from app.plugins.watchedcleanup import WatchedCleanup, engine, moviepilot, storage
+from app.plugins.watchedcleanup import WatchedCleanup, engine, moviepilot, storage, views
 from app.plugins.watchedcleanup.engine import Cleanup, Journal
 from app.plugins.watchedcleanup.evidence import selection
 from app.plugins.watchedcleanup.moviepilot import MoviePilot
@@ -133,8 +133,9 @@ def setup(tmp_path, db, monkeypatch):
         ),
     )
 
-    def add(first, last=None, watched=True, root=library, torrent=None):
-        name = f"S01E{first:02}.mkv"
+    def add(first, last=None, watched=True, root=library, torrent=None, version=""):
+        label = f".{version}" if version else ""
+        name = f"S01E{first:02}{label}.mkv"
         src, dest = (managed_download if torrent else download) / name, root / name
         src.write_bytes(b"sample")
         os.link(src, dest)
@@ -188,7 +189,7 @@ def setup(tmp_path, db, monkeypatch):
 def test_real_host_and_hardlinks(setup):
     env = setup
     first, second = env.add(1), env.add(2)
-    skipped, later = env.add(3, watched=False), env.add(4)
+    skipped, later = env.add(3, watched=False), env.add(4, watched=False)
     note = first.with_suffix(".nfo")
     note.write_text("metadata")
     report = env.run()
@@ -258,11 +259,10 @@ def test_multi_episode_and_final(setup):
     assert not path.exists()
 
 
-def test_skip_and_resume(setup):
-    setup.add(3)
-    assert setup.run()["removed"] == 0
-    SubscribeOper().update(setup.sid, {"start_episode": 3})
-    assert setup.run()["removed"] == 1
+def test_season_watch_progress_crosses_episodes_with_no_files_or_records(setup):
+    last = setup.add(3)
+    report = setup.run()
+    assert report["removed"] == 1 and not last.exists()
     assert setup.get().start_episode == 4
 
 
@@ -273,14 +273,11 @@ def test_skip_and_resume(setup):
         "playing",
         "user",
         "mismatch",
-        "mapping",
-        "duplicate",
         "unselected",
         "paused",
         "other_download",
         "wrong_root",
         "symbolic_link",
-        "missing",
         "changed_key",
     ],
 )
@@ -294,10 +291,6 @@ def test_fail_closed(setup, case):
         setup.config["user"] = "unavailable"
     elif case == "mismatch":
         setup.show.guids[0].id = "tmdb://123"
-    elif case == "mapping":
-        setup.config["mapping"] = "/plex => /unrelated"
-    elif case == "duplicate":
-        setup.episodes.append(setup.episodes[0])
     elif case == "unselected":
         setup.config["subscriptions"] = []
     elif case == "paused":
@@ -316,18 +309,13 @@ def test_fail_closed(setup, case):
     elif case == "symbolic_link":
         path.unlink()
         path.symlink_to(setup.download / path.name)
-    elif case == "missing":
-        path.rename(path.with_suffix(".saved"))
     elif case == "changed_key":
         SubscribeOper().update(setup.sid, {"activity_key": "other"})
     report = setup.run()
     assert report["removed"] == 0 and setup.get().start_episode == 1, report
     assert "private information" not in json.dumps(report)
-    assert path.exists() or case == "missing"
+    assert path.exists()
     assert (setup.download / path.name).exists()
-    if case == "mapping":
-        assert "Plex 文件路径不在所选媒体库" in report["rows"][0]["note"]
-        assert f"/unrelated/{path.name}" in report["rows"][0]["note"]
 
 
 def test_concurrent_edit(setup, monkeypatch):
@@ -695,7 +683,7 @@ def test_episode_trigger_is_strict_and_independent_of_storage(setup, limit, disk
     setup.pressure["percent"] = disk_usage
     first = setup.add(1)
     unwatched = setup.add(2, watched=False)
-    later = setup.add(3)
+    later = setup.add(3, watched=False)
     report = setup.run()
     assert report["condition"] == {"mode": "episodes", "limit": limit}
     assert report["rows"][0]["episode_count"] == 3
@@ -934,6 +922,100 @@ def torrent_manifest(setup, monkeypatch, videos, *, paths=None):
     return videos
 
 
+def test_library_gap_never_blocks_later_watched_episodes(setup, monkeypatch, ui_nodes):
+    first = setup.add(1, watched=False)
+    later = setup.add(3)
+    unwatched = setup.add(4, watched=False)
+    monkeypatch.setattr(setup.host, "subscriptions", lambda: [replace(setup.get(), note=[2])])
+
+    report = setup.run(manual=True)
+    row = report["rows"][0]
+    assert report["planned"] == 2 and row["new"] == 4, report
+    assert row["watched_through"] == 3
+    assert {"可清理 2 集", "已看至 E03"} <= {
+        node["text"] for node in ui_nodes([views.series_panel(report, row)])
+    }
+    assert row["error"] == "" and setup.get().start_episode == 1
+    assert first.exists() and later.exists() and unwatched.exists()
+
+
+def test_episode_watch_proof_applies_to_multiple_mp_versions(setup):
+    original = setup.add(1, watched=False, version="first")
+    alternate = setup.add(1, watched=True, version="second")
+    unseen = setup.add(2, watched=False)
+    setup.episodes[1].ratingKey = 201
+    setup.episodes[1].media[0].parts[0].file = "/plex/S01E01.different-version.mkv"
+
+    report = setup.run()
+    assert not report["rows"][0]["error"] and report["removed"] == 1, report
+    assert len(report["rows"][0]["files"]) == 2 and setup.get().start_episode == 2
+    assert not original.exists() and not alternate.exists() and unseen.exists()
+    assert all((setup.download / file.name).is_file() for file in (original, alternate))
+
+
+def test_a_playing_copy_protects_every_version_of_the_episode(setup):
+    original = setup.add(1, version="first")
+    alternate = setup.add(1, watched=False, version="second")
+    second = setup.add(2)
+    setup.episodes[1].ratingKey = 201
+    setup.plex.sessions = lambda: [NS(ratingKey=201)]
+
+    report = setup.run()
+    assert report["removed"] == 0 and setup.get().start_episode == 1, report
+    assert all(path.exists() for path in (original, alternate, second))
+
+
+def test_file_with_watch_evidence_is_removed_after_other_versions(setup):
+    combined = setup.add(1, 3)
+    alternate = setup.add(2, version="alternate", watched=False)
+    lookup = setup.plex.fetchItem
+
+    def fetch(key):
+        if key == 103 and not combined.exists():
+            raise LookupError("Plex has already rescanned the deleted file")
+        return lookup(key)
+
+    setup.plex.fetchItem = fetch
+    report = setup.run()
+    assert report["removed"] == 3 and not report["rows"][0]["error"], report
+    assert not combined.exists() and not alternate.exists()
+
+
+def test_watch_progress_from_a_different_season_never_applies(setup):
+    current = setup.add(1, watched=False)
+    other_season = video(5, "S02E05.mkv")
+    other_season.parentIndex = 2
+    setup.episodes.append(other_season)
+
+    report = setup.run()
+    assert current.exists() and report["removed"] == 0 and setup.get().start_episode == 1, report
+
+
+def test_next_episode_outside_current_library_waits_for_organization(setup):
+    first = setup.add(1)
+
+    report = setup.run(manual=True)
+    row = report["rows"][0]
+    assert report["planned"] == 1 and row["new"] == 2, report
+    assert row["boundary"] == "waiting" and "E02 起暂无" in row["note"]
+    assert row["error"] == "" and first.exists()
+
+
+@pytest.mark.parametrize("organized", [False, True])
+def test_empty_plex_show_is_waiting_only_without_organized_episodes(setup, organized):
+    if organized:
+        setup.add(1)
+    setup.plex.library.search = lambda **kwargs: []
+
+    report = setup.run(manual=True)
+    row = report["rows"][0]
+    assert report["planned"] == 0 and row["new"] == setup.get().start_episode == 1, report
+    if organized:
+        assert row["error"] == "Plex 当前媒体库没有这部剧"
+    else:
+        assert row["error"] == "" and row["boundary"] == "waiting"
+
+
 def plex_history(setup, **event_overrides):
     setup.show.title = "星海"
     setup.show.librarySectionID = 5
@@ -956,7 +1038,7 @@ def plex_history(setup, **event_overrides):
     setup.plex.library.sectionByID = {5: setup.section}.__getitem__
 
 
-def test_missing_episode_with_same_account_history_can_advance(setup, monkeypatch):
+def test_later_watch_progress_covers_a_missing_episode_in_the_same_pack(setup, monkeypatch):
     missing, current = setup.add(1, torrent="batch"), setup.add(2, torrent="batch")
     torrent_manifest(setup, monkeypatch, {"batch": [missing.name, current.name]})
     missing.unlink()
@@ -966,7 +1048,7 @@ def test_missing_episode_with_same_account_history_can_advance(setup, monkeypatc
     check = setup.run(manual=True)
     assert check["rows"][0]["new"] == 3 and check["planned"] == 1, check
     assert check["rows"][0]["files"][0]["status"] == "已看且库文件缺失"
-    assert setup.plex.query.call_args.kwargs["params"]["accountID"] == "7"
+    setup.plex.query.assert_not_called()
     assert current.exists() and setup.get().start_episode == 1
 
     report = setup.run()
@@ -1023,7 +1105,8 @@ def test_ambiguous_seed_of_absent_episode_cannot_block_or_split_other_packs(setu
 
 @pytest.mark.parametrize("case", ["other-account", "old-history", "path-present", "unknown-pack-member"])
 def test_missing_episode_requires_verified_history_absence_and_whole_pack(setup, monkeypatch, case):
-    missing, current = setup.add(1, torrent="batch"), setup.add(2, torrent="batch")
+    missing = setup.add(1, torrent="batch")
+    current = setup.add(2, torrent="batch", watched=case == "unknown-pack-member")
     names = [missing.name, current.name]
     if case == "unknown-pack-member":
         names.append("S01E03.mkv")
