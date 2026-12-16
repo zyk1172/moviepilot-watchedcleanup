@@ -2,6 +2,7 @@
 
 from json import dumps
 
+from .engine import execution_result
 from .evidence import selection
 
 DEFAULTS = {
@@ -173,7 +174,7 @@ def subscription_picker(subs):
     ]
 
 
-def form(servers, roots, subs, errors):
+def form(servers, roots, subs):
     def field(kind, key, name, **props):
         return node(kind, model=key, label=name, density="compact", **props)
 
@@ -312,7 +313,6 @@ def form(servers, roots, subs, errors):
         ],
     )
     sections = [
-        *[alert(message, "error") for message in errors],
         section(
             "运行方式",
             "power",
@@ -362,7 +362,9 @@ def form(servers, roots, subs, errors):
 def summary(report):
     if report["preview"]:
         return f"检查 · 可清理 {report['planned']} 集 · 文件合计 {size(report['estimate'])}"
-    return f"执行 · 已移除 {report['removed']} 集 · 文件合计 {size(report['bytes'])}"
+    if report["removed"]:
+        return f"执行 · 已移除 {report['removed']} 集 · 文件合计 {size(report['bytes'])}"
+    return "执行 · 已推进订阅起始集"
 
 
 def delta_text(report):
@@ -395,7 +397,7 @@ def card_grid(children, width=165):
     return node(
         "div",
         children=children,
-        style=f"display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,{width}px),1fr));gap:8px",
+        style=f"display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,{width}px),1fr));gap:8px",
     )
 
 
@@ -410,7 +412,6 @@ def controls(config, state, plugin_id):
     preview = config.get("dry_run") is not False
     busy = state["queued"] or state["running"]
     endpoint = f"plugin/{plugin_id}"
-    mode = chip("仅检查", "file-search-outline") if preview else chip("正式清理", "broom", "warning")
     activity = (
         chip("执行中", "progress-clock")
         if state["running"]
@@ -424,23 +425,27 @@ def controls(config, state, plugin_id):
     condition = {
         "storage": f"存储使用率超过 {config['threshold']}% 时触发",
         "episodes": f"单个订阅在库超过 {config['episode_threshold']} 集时触发",
-    }.get(trigger_mode, "清理条件无效")
+    }.get(trigger_mode, "")
+    if preview:
+        condition = f"仅检查 · {condition}" if condition else "仅检查"
     return node(
         "VCard",
         variant="flat",
         color="transparent",
         border=True,
-        **{"class": "no-blur pa-3"},
+        **{
+            "class": "no-blur pa-3",
+            "style": "border-radius:var(--app-surface-radius,12px)",
+        },
         children=[
-            row_layout(
-                node("span", role="status", children=[activity]),
-                mode,
-                label(condition, "text-caption text-medium-emphasis"),
-            ),
             node(
                 "div",
-                **{"class": "mt-2"},
+                **{"class": "d-flex flex-wrap align-center justify-space-between ga-2"},
                 children=[
+                    row_layout(
+                        node("span", role="status", children=[activity]),
+                        label(condition, "text-caption text-medium-emphasis"),
+                    ),
                     row_layout(
                         action_button(
                             "手动执行",
@@ -459,7 +464,7 @@ def controls(config, state, plugin_id):
                             f"{endpoint}/run-once",
                             method="POST",
                             params={"preview": True},
-                            color="info",
+                            color="primary",
                             variant="tonal",
                             title="检查所选媒体库，保留订阅和文件",
                             disabled=busy,
@@ -471,7 +476,7 @@ def controls(config, state, plugin_id):
                             variant="text",
                             **{"aria-label": "刷新结果"},
                         ),
-                    )
+                    ),
                 ],
             ),
             *(
@@ -488,7 +493,6 @@ def controls(config, state, plugin_id):
                 if busy
                 else []
             ),
-            *([alert(state["error"], "error")] if state["error"] else []),
         ],
     )
 
@@ -539,32 +543,6 @@ def volume_summary(volumes):
     return content
 
 
-def outcome(report):
-    count = len(report["errors"]) + sum(bool(row["error"]) for row in report["rows"])
-    if count:
-        return chip(f"{count} 项异常", "alert-circle-outline", "warning")
-    condition = report.get("condition", {})
-    rows = report["rows"]
-    if (
-        condition.get("mode") == "episodes"
-        and rows
-        and all(row.get("episode_count", float("inf")) <= condition["limit"] for row in rows)
-    ):
-        return chip("未超过集数阈值", "counter", "secondary")
-    if (
-        condition.get("mode", "storage") == "storage"
-        and report["disks"]
-        and not rows
-        and not any(disk["over"] for disk in report["disks"])
-    ):
-        return chip("未达阈值", "gauge-empty", "secondary")
-    if report["preview"]:
-        return chip("检查完成", "file-search-outline")
-    if report["removed"]:
-        return chip("清理完成", "check-circle-outline", "success")
-    return chip("无文件移除", "information-outline", "secondary")
-
-
 def panel(heading, content):
     return node(
         "VExpansionPanel",
@@ -584,60 +562,17 @@ def panels(children):
     )
 
 
-def counts(report):
-    delta = [disk.get("later", disk.get("delta")) for disk in report["disks"]]
-    samples = [value for value in delta if value is not None]
-    episodes = report["planned"] if report["preview"] else report["removed"]
-    total = report["estimate"] if report["preview"] else report["bytes"]
-    return card_grid(
-        [
-            metric("可清理剧集" if report["preview"] else "已移除剧集", f"{episodes} 集", "television-play"),
-            metric("文件容量", size(total), "file-video-outline"),
-            metric("可用空间变化", signed_size(sum(samples)) if samples else "—", "harddisk"),
-        ],
-        102,
-    )
-
-
 def signed_size(value):
     return ("+" if value > 0 else "") + size(value)
 
 
-def metric(name, value, icon):
-    return node(
-        "VCard",
-        variant="flat",
-        color="transparent",
-        border=True,
-        **{"class": "no-blur pa-2"},
-        children=[
-            row_layout(
-                node("VIcon", f"mdi-{icon}", size=18, color="primary"),
-                label(value, "text-subtitle-1 font-weight-bold"),
-            ),
-            label(name, "text-caption text-medium-emphasis"),
-        ],
-    )
-
-
-def episode_row(item, preview):
+def episode_row(item):
     first, last = item["first"], item["last"]
     episode = f"E{first:02}" if first == last else f"E{first:02}–E{last:02}"
-    missing = item["status"] == "已看且库文件缺失"
-    status = "符合清理条件" if preview and not missing else item["status"]
-    icon, color = {
-        "符合清理条件": ("file-search-outline", "primary"),
-        "已移除": ("check-circle-outline", "success"),
-        "文件已不存在": ("file-remove-outline", "secondary"),
-        "已看且库文件缺失": ("check-circle-outline", "secondary"),
-        "等待重新核验": ("alert-circle-outline", "warning"),
-    }.get(status, ("clock-outline", "secondary"))
     fields = [
         label(episode, "text-body-2 font-weight-bold"),
-        chip(status, icon, color),
+        label(size(item["size"]), "text-caption"),
     ]
-    if not missing:
-        fields.append(label(size(item["size"]), "text-caption"))
     if item["links"] > 1:
         fields.append(chip("硬链接", "link-variant", "secondary"))
     return node(
@@ -649,193 +584,181 @@ def episode_row(item, preview):
 
 def series_panel(report, row):
     preview = report["preview"]
-    files = row["files"]
-    finished = len({n for f in files if f["status"] == "已移除" for n in range(f["first"], f["last"] + 1)})
-    cleanable = len(
-        {n for f in files if f["status"] != "已看且库文件缺失" for n in range(f["first"], f["last"] + 1)}
-    )
-    boundary = {
-        "waiting": ("等待入库", "clock-outline", "secondary"),
-        "gap": ("订阅缺集", "playlist-minus", "warning"),
-    }.get(row.get("boundary"))
-    if row["error"]:
-        status = chip("有异常", "alert-circle-outline", "warning")
-    elif "episode_count" in row and row["episode_count"] <= report["condition"]["limit"]:
-        status = chip("未超过阈值", "counter", "secondary")
-    elif row.get("retained_torrent") and not finished and not (preview and files):
-        status = chip("整包保留", "package-variant-closed", "warning")
-    elif preview and cleanable:
-        status = chip(f"可清理 {cleanable} 集", "file-search-outline")
-    elif finished:
-        status = chip(f"移除 {finished} 集", "check-circle-outline", "success")
-    elif files and not cleanable:
-        status = chip("库文件已缺失", "check-circle-outline", "secondary")
-    elif files and all(f["status"] in ("文件已不存在", "已看且库文件缺失") for f in files):
-        status = chip("待办已处理", "check-circle-outline", "success")
-    elif boundary:
-        status = chip(*boundary)
-    else:
-        status = chip("已跳过", "minus-circle-outline", "secondary")
-    heading = row_layout(label(row["name"], "text-body-2 font-weight-bold"), status)
-    if row.get("retained_torrent") and status["text"] != "整包保留":
-        heading["content"].append(chip("整包保留", "package-variant-closed", "warning"))
-    elif boundary and row.get("boundary") == "gap" and status["text"] != boundary[0] and not row["error"]:
-        heading["content"].append(chip(*boundary))
-    if (count := row.get("episode_count", row.get("library_count"))) is not None:
-        heading["content"].append(label(f"在库 {count} 集", "text-caption"))
-    if row.get("watched_through"):
-        heading["content"].append(
-            chip(f"已看至 E{row['watched_through']:02}", "eye-check-outline", "secondary")
+    files = [
+        item
+        for item in row["files"]
+        if item["status"] != "已看且库文件缺失" and (preview or item["status"] == "已移除")
+    ]
+    episodes = {n for item in files for n in range(item["first"], item["last"] + 1)}
+    items = [label(row["name"], "text-body-2 font-weight-medium")]
+    if episodes:
+        items.append(
+            chip(f"{'可清理' if preview else '移除'} {len(episodes)} 集", "television-play", "secondary")
         )
-    if row["new"] != row["old"]:
+    if row.get("watched_through") and preview:
+        items.append(label(f"已看至 E{row['watched_through']:02}", "text-caption"))
+    if (row.get("committed") or preview) and row["new"] != row["old"]:
         action = "已推进" if row.get("committed") else "计划"
-        heading["content"].append(label(f"{action} E{row['old']:02} → E{row['new']:02}", "text-caption"))
-    content = [alert(row["error"], "warning")] if row["error"] else []
-    if row["note"]:
-        content.append(label(row["note"], "text-caption text-medium-emphasis"))
-    content.extend(episode_row(item, preview) for item in files)
-    if not content:
-        content.append(label("没有符合条件的文件。", "text-caption"))
-    return panel(heading, content)
+        items.append(label(f"{action} E{row['old']:02} → E{row['new']:02}", "text-caption"))
+    if row.get("retained_torrent"):
+        items.append(chip("整包保留", "package-variant-closed", "secondary"))
+    if files:
+        return panel(row_layout(*items), [episode_row(item) for item in files])
+    return row_layout(*items)
 
 
 def report_details(report):
-    content = [alert(err, "warning") for err in report["errors"]]
-    for disk in report["disks"]:
-        if "delta" in disk:
-            changes = [chip(signed_size(disk["delta"]), "harddisk", "secondary")]
-            if "later" in disk:
-                changes.append(chip(f"复测 {signed_size(disk['later'])}", "refresh", "secondary"))
-            content.append(row_layout(label(" · ".join(disk["roots"]), "text-caption"), *changes))
-    if report["rows"]:
-        rows = sorted(
-            report["rows"],
-            key=lambda row: (
-                not bool(row["error"]),
-                not row.get("retained_torrent", False),
-                not bool(row["files"]),
-            ),
-        )
-        content.append(panels([series_panel(report, row) for row in rows]))
-    return content
+    rows = [
+        series_panel(report, row)
+        for row in report["rows"]
+        if row.get("committed") or (report["preview"] and (row["files"] or row.get("retained_torrent")))
+    ]
+    folded = [row for row in rows if row["component"] == "VExpansionPanel"]
+    return [
+        *([panels(folded)] if folded else []),
+        *[row for row in rows if row["component"] != "VExpansionPanel"],
+    ]
 
 
 def report_caption(report):
     trigger = {"manual": "手动", "scheduled": "定时"}.get(report.get("trigger"))
-    return " · ".join(
-        part for part in (report["time"], trigger, "检查" if report["preview"] else "清理") if part
-    )
-
-
-def retained_count(report):
-    return sum(bool(row.get("retained_torrent")) for row in report["rows"])
+    return " · ".join(part for part in (report["time"], trigger) if part)
 
 
 def report_heading(report):
-    tags = [outcome(report)]
-    if retained := retained_count(report):
-        tags.append(chip(f"{retained} 部整包保留", "package-variant-closed", "warning"))
-    return row_layout(
-        *tags,
-        label(report_caption(report), "text-caption text-medium-emphasis"),
+    episodes = report["removed"]
+    if episodes:
+        status = chip(f"移除 {episodes} 集", "check-circle-outline", "success")
+    else:
+        status = chip("已推进订阅", "arrow-right-circle-outline", "secondary")
+    return row_layout(status, label(report_caption(report), "text-caption text-medium-emphasis"))
+
+
+def subscription_card(sub):
+    poster = sub.poster if sub.poster and sub.poster.startswith(("https://", "http://")) else None
+    thumbnail = (
+        node("VImg", src=poster, cover=True, width=30, height=40, alt="")
+        if poster
+        else node("VIcon", "mdi-television", size=18, color="primary")
     )
-
-
-def page(config, volumes, subs, history, errors, state, plugin_id):
-    selected = [sub_item(sub) for sub in subs if selection(sub) in (config.get("subscriptions") or [])]
-    latest = history[0] if history else None
-    recent = (
-        [latest_report(latest)]
-        if latest
-        else [label("暂无记录。可以先检查可清理文件。", "text-body-2 text-medium-emphasis mt-2")]
-    )
-
-    secondary = [
-        panel(
-            row_layout(node("VIcon", "mdi-harddisk", size=18), label(f"媒体库存储 · {len(volumes)} 卷")),
-            [
-                overview_disk(disk, show_paths=True)
-                for disk in sorted(volumes, key=lambda disk: -disk["percent"])
-            ]
-            or [label("暂无可用的媒体库容量数据。")],
-        ),
-        panel(
-            row_layout(
-                node("VIcon", "mdi-television-guide", size=18), label(f"管理中的订阅 · {len(selected)}")
-            ),
-            [node("VListItem", density="compact", title=item["title"], **item["props"]) for item in selected]
-            or [label("请在设置里选择需要管理的在订剧季。")],
-        ),
-        panel(
-            row_layout(node("VIcon", "mdi-history", size=18), label(f"执行历史 · {max(0, len(history) - 1)}")),
-            [
-                panels(
-                    [
-                        panel(
-                            row_layout(
-                                outcome(report),
-                                label(report_caption(report), "text-caption"),
-                                label(summary(report), "text-caption"),
+    return node(
+        "VCard",
+        variant="tonal",
+        hover=True,
+        border=True,
+        rounded="lg",
+        **{
+            "class": "no-blur",
+            "aria-label": sub.name,
+            "style": "border-radius:var(--app-control-radius,10px)",
+        },
+        children=[
+            node(
+                "VCardText",
+                **{"class": "d-flex align-center ga-2 pa-2", "style": "min-height:56px"},
+                children=[
+                    node(
+                        "div",
+                        children=[thumbnail],
+                        **{
+                            "class": "rounded d-flex align-center justify-center overflow-hidden bg-surface-variant",
+                            "style": "width:30px;height:40px;flex:none",
+                            "aria-hidden": True,
+                        },
+                    ),
+                    node(
+                        "div",
+                        title=sub.name,
+                        **{"style": "min-width:0"},
+                        children=[
+                            label(sub.name, "text-body-2 font-weight-medium text-truncate"),
+                            label(
+                                f"S{sub.season:02} · 起订 E{sub.start_episode or 1:02}",
+                                "text-caption text-medium-emphasis",
                             ),
-                            [counts(report), *report_details(report)],
-                        )
-                        for report in history[1:]
-                    ]
-                )
-            ]
-            if len(history) > 1
-            else [label("暂无更早记录。")],
-        ),
-    ]
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    )
+
+
+def record_list(history):
+    if not history:
+        return [label("暂无清理或起订集推进记录", "text-body-2 text-medium-emphasis")]
+    records = []
+    for report in history[:6]:
+        result = []
+        if report["removed"]:
+            result.append(label(f"文件 {size(report['bytes'])}", "text-caption"))
+            deltas = [disk.get("later", disk.get("delta")) for disk in report["disks"]]
+            if samples := [value for value in deltas if value is not None]:
+                result.append(label(f"可用空间 {signed_size(sum(samples))}", "text-caption"))
+        records.append(panel(report_heading(report), [row_layout(*result), *report_details(report)]))
+    return [panels(records)]
+
+
+def manual_feedback(manual, history):
+    if not manual or execution_result(manual) or (history and manual["time"] < history[0]["time"]):
+        return []
+    caption = label(report_caption(manual), "text-caption text-medium-emphasis")
+    if manual["preview"] and manual["planned"]:
+        text = f"检查可清理 {manual['planned']} 集"
+    elif manual["preview"] and any(row.get("retained_torrent") for row in manual["rows"]):
+        text = "检查结果 · 整包保留"
+    else:
+        return [row_layout(label("本轮无清理结果"), caption)]
+    return [panels([panel(row_layout(label(text), caption), report_details(manual))])]
+
+
+def page(config, volumes, subs, history, manual, state, plugin_id):
+    selected_keys = set(config.get("subscriptions") or ())
+    selected = [subscription_card(sub) for sub in subs if selection(sub) in selected_keys]
+    history = [report for report in history if execution_result(report)]
     return [
-        controls(config, state, plugin_id),
-        *[alert(error, "warning") for error in errors],
-        node("section", **{"class": "mt-4"}, children=[title("最近一次执行"), *recent]),
         node(
-            "section",
-            **{"class": "mt-4"},
-            children=[title("存储与记录", css="text-subtitle-2 mb-2"), panels(secondary)],
-        ),
-    ]
-
-
-def latest_report(report):
-    detail = report_details(report)
-    info = [report_heading(report), counts(report)]
-    if detail:
-        count = len(report["rows"])
-        heading = row_layout(
-            node("VIcon", "mdi-format-list-bulleted", size=18),
-            label(f"逐剧结果 · {count} 部" if count else "本轮明细"),
+            "div",
+            **{"class": "d-flex flex-column ga-3"},
+            children=[
+                controls(config, state, plugin_id),
+                *manual_feedback(manual, history),
+                node(
+                    "section",
+                    children=[
+                        title("管理中的订阅", css="text-subtitle-2 mb-2"),
+                        card_grid(selected, 145)
+                        if selected
+                        else label("在设置中选择要管理的剧季", "text-body-2 text-medium-emphasis"),
+                    ],
+                ),
+                node(
+                    "section",
+                    children=[
+                        title("媒体库存储", css="text-subtitle-2"),
+                        *volume_summary(volumes),
+                    ],
+                ),
+                node(
+                    "section",
+                    children=[
+                        title("执行记录", css="text-subtitle-2 mb-2"),
+                        *record_list(history),
+                    ],
+                ),
+            ],
         )
-        info.append(panels([panel(heading, detail)]))
-    return node("div", children=info, **{"class": "d-flex flex-column ga-2 mt-2"})
+    ]
 
 
 def dashboard(volumes, history):
-    latest = history[0] if history else None
-    if latest:
-        values = (
-            [f"可清理 {latest['planned']} 集", f"文件 {size(latest['estimate'])}"]
-            if latest["preview"]
-            else [f"已移除 {latest['removed']} 集", f"文件 {size(latest['bytes'])}"]
-        )
-        samples = [d.get("later", d.get("delta")) for d in latest["disks"]]
-        if any(value is not None for value in samples):
-            values.append(f"可用空间 {signed_size(sum(value for value in samples if value is not None))}")
-        activity = [
-            report_heading(latest),
-            label(" · ".join(values), "text-body-2 font-weight-medium"),
-        ]
-    else:
-        activity = [label("暂无执行记录", "text-body-2 text-medium-emphasis")]
+    latest = next((report for report in history if execution_result(report)), None)
     return [
         node(
             "div",
             children=[
-                *activity,
-                node("VDivider"),
                 *volume_summary(volumes),
+                *([node("VDivider"), report_heading(latest)] if latest else []),
             ],
             **{"class": "d-flex flex-column ga-2"},
         )

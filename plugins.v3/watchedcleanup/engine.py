@@ -47,6 +47,13 @@ def progress_failures(report):
     return pending
 
 
+def execution_result(report):
+    return not report.get("preview") and (
+        bool(report.get("removed"))
+        or any(row.get("committed") and row["old"] != row["new"] for row in report.get("rows", []))
+    )
+
+
 class Journal:
     """单独保存待办和历史，历史轮转不会丢弃未收尾的删除操作。"""
 
@@ -86,7 +93,14 @@ class Journal:
             os.close(fd)
 
     def save_report(self, report):
-        self.write("history", [report, *self.read("history", [])[:99]])
+        if report.get("trigger") == "manual":
+            self.write("manual-result", report)
+        if not execution_result(report) and not progress_failures(report):
+            return
+        history = [
+            entry for entry in self.read("history", []) if execution_result(entry) or progress_failures(entry)
+        ]
+        self.write("history", [report, *history[:99]])
 
 
 def remeasure(disks, key):

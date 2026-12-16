@@ -22,6 +22,7 @@ from .engine import (
     Cleanup,
     Journal,
     cleanup_condition,
+    execution_result,
     now,
     progress_failures,
     reason,
@@ -38,7 +39,7 @@ class WatchedCleanup(_PluginBase):
     plugin_name = "已看剧集清理"
     plugin_desc = "按存储或在库集数条件，依据 Plex 已看进度推进订阅并清理媒体库剧集。"
     plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.2.8"
+    plugin_version = "1.2.9"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"
@@ -46,32 +47,28 @@ class WatchedCleanup(_PluginBase):
     auth_level = 1
     _config = views.DEFAULTS
     _stopped = True
-    _problem = ""
 
     def __init__(self):
         super().__init__()
         self._run_gate = Lock()
         self._running = False
         self._manual_ticket = None
-        self._run_error = ""
 
     def init_plugin(self, config=None):
         with self._run_gate:
             self._manual_ticket = None
-            self._run_error = ""
             self._config = {**deepcopy(views.DEFAULTS), **deepcopy(config or {})}
             self._stopped = False
-        self._problem = ""
         self._trigger = None
         try:
             self._trigger = CronTrigger.from_crontab(self._config["cron"], timezone=settings.TZ)
         except TypeError, ValueError, AttributeError:
-            self._problem = "Cron 无效，定时任务已停用"
+            logger.warning("已看剧集清理 Cron 无效，定时任务已停用")
         if self._config.get("once") is True:
             self._config["once"] = False
             self.update_config(self._config)
             if not self._schedule("preview", self.preview_once, "已看剧集清理 · 检查可清理文件", 3):
-                self._problem = "检查任务未能注册，请在调度服务就绪后重试"
+                logger.warning("已看剧集清理未能注册设置页提交的检查任务")
         if self.get_state() and self._config.get("dry_run") is False:
             try:
                 history = Journal(self.get_data_path()).read("history", [])
@@ -134,7 +131,6 @@ class WatchedCleanup(_PluginBase):
                 return {"success": True, "message": "已有任务在处理", "data": {"queued": False}}
             ticket = uuid4().hex
             self._manual_ticket = ticket
-            self._run_error = ""
             is_preview = preview or self._config.get("dry_run") is not False
 
         name = "检查可清理文件" if is_preview else "手动清理"
@@ -144,8 +140,8 @@ class WatchedCleanup(_PluginBase):
             with self._run_gate:
                 if self._manual_ticket == ticket:
                     self._manual_ticket = None
-                    self._run_error = "调度器未能接受请求，请稍后重试。"
-            raise HTTPException(503, "调度器未能接受请求，请稍后重试")
+            logger.warning("已看剧集清理调度器未能接受手动任务")
+            raise HTTPException(503, "本次任务暂未提交")
         return {"success": True, "message": "任务已提交", "data": {"queued": True}}
 
     def run_status(self):
@@ -155,7 +151,7 @@ class WatchedCleanup(_PluginBase):
                 "data": {
                     "running": self._running,
                     "queued": bool(self._manual_ticket) and not self._running,
-                    "error": self._run_error,
+                    "error": "",
                 },
             }
 
@@ -191,7 +187,6 @@ class WatchedCleanup(_PluginBase):
             if self._stopped or self._running or self._manual_ticket != ticket:
                 return None
             self._running = True
-            self._run_error = ""
             config = self._config
         try:
             trigger = "manual" if ticket or manual else "scheduled"
@@ -213,32 +208,25 @@ class WatchedCleanup(_PluginBase):
             report = cleanup.run(manual, trigger=trigger)
         except Exception as exc:
             message = reason(exc)
-            with self._run_gate:
-                self._run_error = message
             logger.error(f"已看剧集清理未能完成 {message}")
             return None
         errors = report["errors"] + [row["error"] for row in report["rows"] if row["error"]]
-        logger.info(f"已看剧集清理 {views.summary(report)} · {len(errors)} 项异常")
-        if not report["preview"] and (report["removed"] or errors):
-            if report["removed"] or progress_failures(report):
-                self._schedule(
-                    "space-" + report["id"],
-                    self.recheck,
-                    "已看剧集清理 · 空间复测",
-                    120,
-                    report_id=report["id"],
-                )
+        for message in dict.fromkeys(errors):
+            logger.warning(f"已看剧集清理 {message}")
+        if report["removed"] or progress_failures(report):
+            self._schedule(
+                "space-" + report["id"], self.recheck, "已看剧集清理 · 空间复测", 120, report_id=report["id"]
+            )
+        if execution_result(report):
+            logger.info(f"已看剧集清理 {views.summary(report)}")
             if config.get("notify") is True:
                 lines = [views.summary(report), *views.delta_text(report)]
                 lines += [
                     f"{r['name']} 起始集 {r['old']} → {r['new']}" for r in report["rows"] if r.get("committed")
                 ]
-                lines += errors[:5]
                 try:
                     self.post_message(
-                        mtype=MessageType.Plugin,
-                        title="已看剧集清理" + (" · 有异常" if errors else " · 完成"),
-                        text="\n".join(lines),
+                        mtype=MessageType.Plugin, title="已看剧集清理 · 本轮结果", text="\n".join(lines)
                     )
                 except Exception as exc:
                     logger.warning(f"清理结果通知发送失败 {reason(exc)}")
@@ -294,31 +282,39 @@ class WatchedCleanup(_PluginBase):
                 logger.info(f"已看剧集清理 {sub.name} 订阅进度已复核")
 
     def get_form(self):
-        errors, servers, roots, subs = [], [], [], []
+        servers, roots, subs = [], [], []
         try:
             host = MoviePilot(self.systemconfig)
             roots, _ = host.choices()
             subs = host.subscriptions()
             servers = list(MediaServerHelper().get_services(type_filter="plex"))
         except Exception as exc:
-            errors.append(reason(exc))
-        return views.form(servers, roots, subs, errors)
+            logger.warning(f"已看剧集清理读取设置选项失败 {reason(exc)}")
+        return views.form(servers, roots, subs)
 
     def _data(self):
-        errors = [self._problem] if self._problem else []
         disks, history, subs = [], [], []
+        manual = None
         try:
-            history = Journal(self.get_data_path()).read("history", [])
+            log = Journal(self.get_data_path())
+            history = log.read("history", [])
+            manual = log.read("manual-result", None)
+        except Exception as exc:
+            logger.warning(f"已看剧集清理读取报告失败 {reason(exc)}")
+        try:
             host = MoviePilot(self.systemconfig)
             subs = host.subscriptions()
+            if not self._config.get("roots"):
+                return disks, subs, history, manual
             roots, _ = host.directories(self._config)
             mounts, failed = volumes(roots)
             mode, limit = cleanup_condition(self._config)
             disks = disk_rows(mounts, limit if mode == "storage" else None)
-            errors.extend("目录或挂载不可用 " + name for name in failed)
+            for name in failed:
+                logger.warning(f"已看剧集清理目录或挂载不可用 {name}")
         except Exception as exc:
-            errors.append(reason(exc))
-        return disks, subs, history, errors
+            logger.warning(f"已看剧集清理读取状态失败 {reason(exc)}")
+        return disks, subs, history, manual
 
     def get_page(self):
         return views.page(self._config, *self._data(), self.run_status()["data"], self.__class__.__name__)
