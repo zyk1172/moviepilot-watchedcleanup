@@ -1,7 +1,7 @@
 [tool.ruff]
-target-version = "py314"
+target-version = "py312"
 line-length = 112
-src = ["plugins.v3", "tests"]
+src = ["plugins.v3", "plugins.v2", "tests"]
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "B", "UP", "SIM"]

@@ -1,17 +1,10 @@
-"""MoviePilot V3 已看剧集清理。"""
+"""MoviePilot 已看剧集清理。"""
 
 from copy import deepcopy
-from threading import Lock
+from threading import Lock, Timer
 from typing import Annotated
 from uuid import uuid4
 
-from app.api.dependencies.auth import get_current_active_superuser
-from app.schemas.types import MessageType
-from app.sdk import scheduler
-from app.sdk.config import settings
-from app.sdk.logging import logger
-from app.sdk.plugin import _PluginBase
-from app.sdk.services import MediaServerHelper
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import Body, Depends, HTTPException
 from pydantic import StrictBool
@@ -30,6 +23,15 @@ from .engine import (
 )
 from .evidence import selection
 from .moviepilot import MoviePilot
+from .platform import (
+    MediaServerHelper,
+    MessageType,
+    _PluginBase,
+    get_current_active_superuser,
+    logger,
+    scheduler,
+    settings,
+)
 from .storage import disk_rows, volumes
 
 
@@ -53,16 +55,18 @@ class WatchedCleanup(_PluginBase):
         self._run_gate = Lock()
         self._running = False
         self._manual_ticket = None
+        self._local_jobs = {}
 
     def init_plugin(self, config=None):
         with self._run_gate:
+            self._cancel_local_jobs()
             self._manual_ticket = None
             self._config = {**deepcopy(views.DEFAULTS), **deepcopy(config or {})}
             self._stopped = False
         self._trigger = None
         try:
             self._trigger = CronTrigger.from_crontab(self._config["cron"], timezone=settings.TZ)
-        except TypeError, ValueError, AttributeError:
+        except (TypeError, ValueError, AttributeError):
             logger.warning("已看剧集清理 Cron 无效，定时任务已停用")
         if self._config.get("once") is True:
             self._config["once"] = False
@@ -85,11 +89,32 @@ class WatchedCleanup(_PluginBase):
             except Exception as exc:
                 logger.warning(f"已看剧集清理读取待复核记录失败 {reason(exc)}")
 
+    def _cancel_local_jobs(self):
+        for timer in self._local_jobs.values():
+            timer.cancel()
+        self._local_jobs.clear()
+
     def _schedule(self, job, func, name, delay, **kwargs):
+        add_job = getattr(scheduler, "add_plugin_once_job", None)
+        if add_job is None:
+
+            def run():
+                with self._run_gate:
+                    if self._local_jobs.get(job) is not timer or self._stopped:
+                        return
+                    self._local_jobs.pop(job)
+                func(**kwargs)
+
+            timer = Timer(delay, run)
+            timer.daemon = True
+            with self._run_gate:
+                if self._stopped or job in self._local_jobs:
+                    return False
+                self._local_jobs[job] = timer
+                timer.start()
+            return True
         try:
-            return scheduler.add_plugin_once_job(
-                self.__class__.__name__, job, func, name, delay_seconds=delay, func_kwargs=kwargs
-            )
+            return add_job(self.__class__.__name__, job, func, name, delay_seconds=delay, func_kwargs=kwargs)
         except Exception as exc:
             logger.warning(f"已看剧集清理调度失败 {reason(exc)}")
             return False
@@ -170,6 +195,7 @@ class WatchedCleanup(_PluginBase):
 
     def stop_service(self):
         with self._run_gate:
+            self._cancel_local_jobs()
             self._stopped = True
             self._manual_ticket = None
             self._config = deepcopy(views.DEFAULTS)

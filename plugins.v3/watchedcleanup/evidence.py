@@ -19,17 +19,21 @@ def digest(values):
     return hashlib.sha256(json.dumps(values, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def activity(sub):
+    return getattr(sub, "activity_key", getattr(sub, "date", None))
+
+
 def selection(sub):
     """绑定活动身份，防止整数 ID 重用或用户换季后继承删除权限。"""
     return digest(
         [
             sub.id,
-            sub.activity_key,
+            activity(sub),
             str(sub.media_source),
             sub.media_id,
             sub.season,
             sub.episode_group,
-            sub.owner_identity,
+            getattr(sub, "owner_identity", None),
             sub.username,
         ]
     )
@@ -40,7 +44,7 @@ def eligible(sub):
         sub
         and sub.state == "R"
         and sub.type == "电视剧"
-        and sub.activity_key
+        and activity(sub)
         and sub.media_source
         and sub.media_id
         and (sub.season or 0) > 0

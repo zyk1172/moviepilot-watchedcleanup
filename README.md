@@ -2,21 +2,21 @@
 
 <img src="icons/watchedcleanup.png" width="82" alt="已看剧集清理图标" align="right">
 
-MoviePilot V3 插件。达到清理条件时，按指定 Plex 账号在同一季看完的最高集号推进订阅，再移除这个范围内已核实的媒体库视频。
+MoviePilot 插件。达到清理条件时，按指定 Plex 账号在同一季看完的最高集号推进订阅，再移除这个范围内已核实的媒体库视频。
 
 **首次安装默认停用，且启用了「仅检查」。** 正式清理直接移除文件，不经过回收站。其他监听媒体库变化的插件可能继续删除下载原件或任务，请先检查联动规则。
 
 ## 安装与首次检查
 
-适用于 MoviePilot **3.3.3 至 4.0 之前**的 Linux 容器及支持 POSIX 文件操作的环境。使用 MP 已配置的 Plex 和本地媒体库，包括映射到容器内的 NAS 挂载目录。无需为插件另填令牌。
+适用于 MoviePilot **V2.14.6 起的 V2** 和 **V3.0.0 起的 V3**。宿主需要支持 POSIX 文件操作，插件使用 MoviePilot 已配置的 Plex 和本地媒体库，包括映射到容器内的 NAS 挂载目录。无需为插件另填令牌。
 
-- **插件市场**　当默认分支包含 `package.v3.json` 后，在 MoviePilot 插件市场添加 [zyk1172/moviepilot-watchedcleanup](https://github.com/zyk1172/moviepilot-watchedcleanup)，搜索「已看剧集清理」。
-- **本地仓库**　审查期间可将源码包解压，把含 `package.v3.json`、`plugins.v3/` 和 `icons/` 的目录作为本地插件仓库。将其在 MP 容器内的绝对路径加入 `PLUGIN_LOCAL_REPO_PATHS`，保留原有目录并用逗号分隔。按宿主本地仓库流程加载插件。
+- **插件市场**　在 MoviePilot 插件市场添加 [zyk1172/moviepilot-watchedcleanup](https://github.com/zyk1172/moviepilot-watchedcleanup)，搜索「已看剧集清理」。仓库提供 `package.v2.json` 和 `package.v3.json`，MoviePilot 会按宿主版本选择安装包。
+- **本地仓库**　解压源码包后，把包含对应版本的索引、插件目录和 `icons/` 的仓库根目录加入宿主的 `PLUGIN_LOCAL_REPO_PATHS`。跨主版本升级后，在插件设置中重新勾选需要管理的订阅并运行一次检查。
 
 1. 选择 **媒体库目录** 和 **Plex 服务器**。Plex 用户留空使用 MP 连接账号，或输入用户名、Plex 账号 ID。非默认用户需要当前连接账号有切换授权。
 2. 如果 Plex 和 MP 看到的路径不同，填写映射，每行一组。例如 Plex 报告 `/series/星海/S01E01.mkv`，MP 的整理目标为 `/media/library/星海/S01E01.mkv`，填写 `/series => /media/library`。按完整目录匹配，最具体的路径优先。
 3. 搜索剧名或季号，点击小卡片勾选需要管理的在订剧季。首次建议只选一季，保留「仅检查」，打开「保存后检查可清理文件」并保存。此操作会检查所有选定卷并保留订阅和媒体。
-4. 在详情页核对原起始集、新起始集、每个文件的完整路径和跳过原因。确认后在设置页顶部点击「启用插件」并保存。关闭「仅检查」后，达到清理条件时会正式清理。启用定时检查并保留「仅检查」可长期只观察。
+4. 在详情页核对原起始集、计划起始集和待清理文件。确认后在设置页顶部点击「启用插件」并保存。关闭「仅检查」后，达到清理条件时会正式清理。启用定时检查并保留「仅检查」可长期只观察。
 
 ## 手动执行与查看结果
 
@@ -64,10 +64,13 @@ MoviePilot 首页可添加「已看剧集清理」组件，查看最近一次结
 
 ```sh
 uv sync --project ../MoviePilot --locked --python 3.14
-../MoviePilot/.venv/bin/ruff check plugins.v3 tests
-../MoviePilot/.venv/bin/ruff format --check plugins.v3 tests
+../MoviePilot/.venv/bin/ruff check plugins.v3 plugins.v2 scripts tests
+../MoviePilot/.venv/bin/ruff format --check plugins.v3 plugins.v2 scripts tests
+python scripts/sync-v2.py --check
 env -u CONFIG_DIR DB_TYPE=sqlite PYTHONPATH=../MoviePilot \
   ../MoviePilot/.venv/bin/python -m pytest -p tests.conftest -q tests
 ```
 
 测试使用宿主的隔离数据库、原生插件加载器、订阅事务及缺集逻辑，文件操作只在临时目录进行。Plex 使用模拟服务与 PlexAPI 分集解析，磁盘占用由测试控制。测试不覆盖真实 NAS 部署、实际播放会话、前端交互和第三方插件联动。
+
+修改插件源文件后运行 `python scripts/sync-v2.py`，同步 V2 市场索引和安装目录。兼容检查使用对应宿主的 Python 和测试配置，覆盖加载、手动检查、起订集写入和媒体库清理。

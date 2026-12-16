@@ -109,7 +109,7 @@ def remeasure(disks, key):
             vol = measure(disk["roots"][0])
             if vol.device == disk["device"] and vol.total == disk["total"]:
                 disk[key] = vol.free - disk["free"]
-        except OSError, Blocked:
+        except (OSError, Blocked):
             continue
 
 
@@ -237,7 +237,7 @@ class Cleanup:
                     continue
                 inspect_file(record, self.mounts, self.downloads)
                 self.host.check_record(sub, record)
-            except Blocked, OSError:
+            except (Blocked, OSError):
                 continue
             episodes.update(range(begin, last + 1))
         return len(episodes)
@@ -292,7 +292,7 @@ class Cleanup:
                 for path in sorted(paths - included):
                     try:
                         record = current_record(records[path])
-                    except Blocked, FileNotFoundError:
+                    except (Blocked, FileNotFoundError):
                         if first > frontier or path in present:
                             raise
                         # 缺失文件的旧记录不能证明唯一原件，不能用于核验其他种子的完整清单。
