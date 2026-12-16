@@ -1,4 +1,4 @@
-name: MoviePilot V3 plugin
+name: MoviePilot plugin
 on:
   pull_request:
   push:
@@ -30,10 +30,56 @@ jobs:
         run: uv sync --project .host --locked --python 3.14
       - name: Lint and verify formatting
         run: |
-          .host/.venv/bin/ruff check plugins.v3 tests
-          .host/.venv/bin/ruff format --check plugins.v3 tests
+          .host/.venv/bin/ruff check plugins.v3 plugins.v2 scripts tests
+          .host/.venv/bin/ruff format --check plugins.v3 plugins.v2 scripts tests
+          .host/.venv/bin/python scripts/sync-v2.py --check
       - name: Test plugin in isolated V3 host
         env:
           PYTHONDONTWRITEBYTECODE: '1'
           PYTHONPATH: ${{ github.workspace }}/.host
         run: .host/.venv/bin/python -m pytest -p tests.conftest -q tests
+
+  compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { host: v2.14.6, python: '3.12', generation: v2 }
+          - { host: v2.15.6, python: '3.12', generation: v2 }
+          - { host: v3.0.0, python: '3.14', generation: v3 }
+          - { host: v3.1.0, python: '3.14', generation: v3 }
+          - { host: v3.2.0, python: '3.14', generation: v3 }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: jxxghp/MoviePilot
+          ref: ${{ matrix.host }}
+          path: .host
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.15"
+          enable-cache: true
+          cache-dependency-glob: |
+            .host/uv.lock
+            .host/requirements*.in
+      - name: Install MoviePilot V3 dependencies
+        if: matrix.generation == 'v3'
+        run: uv sync --project .host --locked --python ${{ matrix.python }}
+      - name: Install MoviePilot V2 dependencies
+        if: matrix.generation == 'v2'
+        run: |
+          uv venv --python ${{ matrix.python }} .host/.venv
+          uv pip install --python .host/.venv/bin/python -r .host/requirements.txt -r .host/requirements-dev.in
+      - name: Exercise the packaged plugin on this host
+        working-directory: .host
+        env:
+          DB_TYPE: sqlite
+          PYTHONDONTWRITEBYTECODE: '1'
+          PYTHONPATH: '.'
+        run: .venv/bin/python -m pytest --noconftest -p tests.conftest -q ../tests/compatibility_host.py

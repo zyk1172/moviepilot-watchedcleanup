@@ -395,9 +395,68 @@ def test_lock_and_history(setup):
     with setup.log.exclusive(), pytest.raises(Blocked):
         setup.run()
     for i in range(104):
-        setup.log.save_report({"id": i})
+        setup.log.save_report({**engine.new_report(False), "id": i, "removed": 1})
     history = setup.log.read("history", [])
     assert len(history) == 100 and history[0]["id"] == 103 and history[-1]["id"] == 4
+
+
+def test_empty_runs_and_checks_do_not_accumulate_in_history(setup, monkeypatch):
+    plugin = WatchedCleanup()
+    plugin.systemconfig = setup.system
+    monkeypatch.setattr(plugin, "get_data_path", lambda: setup.log.path)
+    monkeypatch.setattr(plugin, "_schedule", Mock(return_value=True))
+    monkeypatch.setattr(plugin, "post_message", Mock())
+    plugin.init_plugin(dict(setup.config, notify=True))
+    old = dict(engine.new_report(False), time="旧的无操作记录", errors=["内部错误"])
+    setup.log.write("history", [old])
+
+    assert plugin.check()["removed"] == 0
+    assert setup.log.read("history", []) == [old]
+    assert "旧的无操作记录" not in json.dumps(plugin.get_page(), ensure_ascii=False)
+    setup.add(1)
+    checked = plugin.preview_once()
+    assert checked["planned"] == 1
+    assert setup.log.read("manual-result", None)["id"] == checked["id"]
+    assert setup.log.read("history", []) == [old]
+
+    result = plugin.check()
+    assert result["removed"] == 1
+    assert [item["id"] for item in setup.log.read("history", [])] == [result["id"]]
+    assert plugin.preview_once()["planned"] == 0
+    assert setup.log.read("manual-result", None)["planned"] == 0
+    assert [item["id"] for item in setup.log.read("history", [])] == [result["id"]]
+    plugin.post_message.assert_called_once()
+
+
+def test_start_episode_advancement_without_files_is_a_record(setup):
+    report = engine.new_report(False)
+    report["rows"] = [{"old": 8, "new": 10, "committed": True}]
+    setup.log.save_report(report)
+    assert setup.log.read("history", []) == [report]
+
+
+def test_home_uses_subscription_cards_and_keeps_diagnostics_internal(setup, monkeypatch, ui_nodes):
+    plugin = WatchedCleanup()
+    plugin.systemconfig = setup.system
+    monkeypatch.setattr(plugin, "get_data_path", lambda: setup.log.path)
+    monkeypatch.setattr(plugin, "post_message", Mock())
+    plugin.init_plugin(dict(setup.config, notify=True))
+    setup.plex.sessions = Mock(side_effect=Blocked("内部 Plex 异常"))
+    setup.add(1)
+    assert plugin.check()["rows"][0]["error"] == "内部 Plex 异常"
+    plugin.post_message.assert_not_called()
+    setup.log.write(
+        "history",
+        [
+            dict(engine.new_report(False), time=f"历史 {i}", removed=1, errors=["内部 Plex 异常"])
+            for i in range(8)
+        ],
+    )
+    page = plugin.get_page()
+    cards = [node for node in ui_nodes(page) if node["component"] == "VCard"]
+    assert any(card["props"].get("aria-label") == "星海" and card["props"].get("hover") for card in cards)
+    rendered = json.dumps(page, ensure_ascii=False)
+    assert "内部 Plex 异常" not in rendered and "历史 7" not in rendered and "历史 5" in rendered
 
 
 def test_pressure_drops_mid_run(setup, monkeypatch):

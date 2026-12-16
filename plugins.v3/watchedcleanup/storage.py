@@ -112,7 +112,7 @@ def volumes(roots):
         try:
             volume = measure(root)
             result[volume.root] = volume
-        except OSError, Blocked:
+        except (OSError, Blocked):
             unavailable.append(root)
     return result, unavailable
 
@@ -164,7 +164,7 @@ def hard_link_sources(dest, sources):
                     )
                     if stat.S_ISREG(src.st_mode) and os.path.samestat(src, item) and not same_entry:
                         matched.add(source_path)
-            except Blocked, OSError:
+            except (Blocked, OSError):
                 # 已移除或不可访问的历史原件不能作为证据。
                 continue
     return matched

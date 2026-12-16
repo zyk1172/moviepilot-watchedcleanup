@@ -47,6 +47,13 @@ def progress_failures(report):
     return pending
 
 
+def execution_result(report):
+    return not report.get("preview") and (
+        bool(report.get("removed"))
+        or any(row.get("committed") and row["old"] != row["new"] for row in report.get("rows", []))
+    )
+
+
 class Journal:
     """单独保存待办和历史，历史轮转不会丢弃未收尾的删除操作。"""
 
@@ -86,7 +93,14 @@ class Journal:
             os.close(fd)
 
     def save_report(self, report):
-        self.write("history", [report, *self.read("history", [])[:99]])
+        if report.get("trigger") == "manual":
+            self.write("manual-result", report)
+        if not execution_result(report) and not progress_failures(report):
+            return
+        history = [
+            entry for entry in self.read("history", []) if execution_result(entry) or progress_failures(entry)
+        ]
+        self.write("history", [report, *history[:99]])
 
 
 def remeasure(disks, key):
@@ -95,7 +109,7 @@ def remeasure(disks, key):
             vol = measure(disk["roots"][0])
             if vol.device == disk["device"] and vol.total == disk["total"]:
                 disk[key] = vol.free - disk["free"]
-        except OSError, Blocked:
+        except (OSError, Blocked):
             continue
 
 
@@ -223,7 +237,7 @@ class Cleanup:
                     continue
                 inspect_file(record, self.mounts, self.downloads)
                 self.host.check_record(sub, record)
-            except Blocked, OSError:
+            except (Blocked, OSError):
                 continue
             episodes.update(range(begin, last + 1))
         return len(episodes)
@@ -278,7 +292,7 @@ class Cleanup:
                 for path in sorted(paths - included):
                     try:
                         record = current_record(records[path])
-                    except Blocked, FileNotFoundError:
+                    except (Blocked, FileNotFoundError):
                         if first > frontier or path in present:
                             raise
                         # 缺失文件的旧记录不能证明唯一原件，不能用于核验其他种子的完整清单。
