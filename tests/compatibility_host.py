@@ -1,6 +1,7 @@
 """Run explicitly from a pinned MoviePilot checkout using its own pytest plugin."""
 
 from importlib.util import find_spec
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -10,6 +11,7 @@ from app.testing import bootstrap
 
 ROOT = Path(__file__).resolve().parents[1]
 V3 = find_spec("app.sdk") is not None
+MEDIA_IDS = count(4521)
 
 if V3:
     bootstrap.prepare_v3_backend(ROOT)
@@ -43,9 +45,10 @@ def installation(tmp_path, monkeypatch):
     source.write_bytes(b"video")
     os.link(source, target)
 
-    identity = {"media_source": "themoviedb", "media_id": "4521"}
+    media_id = next(MEDIA_IDS)
+    identity = {"media_source": "themoviedb", "media_id": str(media_id)}
     if not hasattr(Subscribe, "media_source"):
-        identity = {"tmdbid": 4521}
+        identity = {"tmdbid": media_id}
     with get_session_factory().begin() as db:
         sub = Subscribe(
             name="测试剧集",
@@ -92,7 +95,7 @@ def installation(tmp_path, monkeypatch):
     )
     host = MoviePilot(plugin.systemconfig)
     sub = host.get(key)
-    assert sub.media_id == "4521"
+    assert sub.media_id == str(media_id)
     assert selection(sub) in {selection(candidate) for candidate in host.subscriptions()}
     assert len(list(host.records(sub))) == 1
     monkeypatch.setattr(
