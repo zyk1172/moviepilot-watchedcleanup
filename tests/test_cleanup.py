@@ -14,11 +14,13 @@ from app.chain.download import DownloadChain
 from app.chain.media import MediaChain
 from app.db.models.downloadhistory import DownloadFiles, DownloadHistory
 from app.db.models.subscribe import Subscribe
+from app.db.models.subscribehistory import SubscribeHistory
 from app.db.models.transferhistory import TransferHistory
 from app.db.oper.subscribe import SubscribeOper
 from app.plugins.watchedcleanup import WatchedCleanup, engine, moviepilot, storage, views
 from app.plugins.watchedcleanup.engine import Cleanup, Journal
-from app.plugins.watchedcleanup.evidence import selection
+from app.plugins.watchedcleanup.evidence import completed, selection
+from app.plugins.watchedcleanup.legacy import get_session_factory
 from app.plugins.watchedcleanup.moviepilot import MoviePilot
 from app.plugins.watchedcleanup.storage import Blocked
 from app.schemas.types import MediaType
@@ -184,6 +186,137 @@ def setup(tmp_path, db, monkeypatch):
         system=system,
         tmp=base,
     )
+
+
+@pytest.fixture
+def finish_subscription(setup):
+    histories = []
+
+    def finish(**overrides):
+        with get_session_factory().begin() as session:
+            active = session.get(Subscribe, setup.sid)
+            history = dict(
+                name=active.name,
+                username=active.username,
+                type=active.type,
+                media_source=active.media_source,
+                media_id=active.media_id,
+                season=active.season,
+                start_episode=active.start_episode,
+                total_episode=active.total_episode,
+                date="2026-02-01 00:00:00",
+            )
+            session.delete(active)
+            older = SubscribeHistory(**(history | {"date": "2026-01-20 00:00:00"}))
+            session.add(older)
+            latest = SubscribeHistory(**(history | overrides))
+            session.add(latest)
+            session.flush()
+            histories.extend((older.id, latest.id))
+            return latest.id
+
+    yield finish
+    with get_session_factory().begin() as session:
+        for hid in histories:
+            session.delete(session.get(SubscribeHistory, hid))
+
+
+def test_completed_subscription_is_selectable_and_clears_without_writing_progress(
+    setup, finish_subscription, monkeypatch, ui_nodes
+):
+    path = setup.add(3)
+    unwatched = setup.add(4, watched=False)
+    hid = finish_subscription()
+    (archive,) = setup.host.managed_subscriptions()
+    assert archive.id == hid and completed(archive) and setup.get() is None
+    assert setup.run()["removed"] == 0 and path.exists()
+    setup.config["subscriptions"] = [selection(archive)]
+
+    plugin = WatchedCleanup()
+    plugin.systemconfig = setup.system
+    monkeypatch.setattr(plugin, "get_data_path", lambda: setup.log.path)
+    monkeypatch.setattr(plugin, "_schedule", Mock())
+    monkeypatch.setattr(MoviePilot, "advance", Mock())
+    monkeypatch.setattr(MoviePilot, "refresh", Mock())
+    plugin.init_plugin(setup.config)
+    form_nodes = list(ui_nodes(plugin.get_form()[0]))
+    card = next(item for item in form_nodes if item["props"].get("value") == selection(archive))
+    assert "已完成" in card["props"]["title"]
+    assert any(item["text"] == "S01 · 已完成" for item in ui_nodes(plugin.get_page()))
+    preview = plugin.preview_once()
+    assert preview["planned"] == 1 and path.exists()
+    assert preview["rows"][0]["old"] == preview["rows"][0]["new"] == 1
+    report = plugin.check()
+    assert report["removed"] == 1 and not report["errors"] and not report["rows"][0]["error"], report
+    assert report["rows"][0]["completed"] and not report["rows"][0].get("committed")
+    assert not path.exists() and unwatched.exists() and (setup.download / path.name).exists()
+    MoviePilot.advance.assert_not_called()
+    MoviePilot.refresh.assert_not_called()
+    with get_session_factory()() as session:
+        history = session.get(SubscribeHistory, hid)
+        assert history.start_episode == 1 and history.total_episode == 5
+    assert [entry["id"] for entry in setup.log.read("history", [])] == [report["id"]]
+    plugin.stop_service()
+
+
+def test_completed_subscription_requires_matching_season_group_and_plex_identity(setup, finish_subscription):
+    path = setup.add(1)
+    hid = finish_subscription(season=2)
+    with get_session_factory().begin() as session:
+        # The same title and ID with a different season or group cannot be managed.
+        older = next(sub for sub in setup.host.managed_subscriptions() if sub.id != hid)
+        session.get(SubscribeHistory, older.id).episode_group = "different-group"
+    assert setup.host.managed_subscriptions() == []
+    with get_session_factory().begin() as session:
+        session.get(SubscribeHistory, hid).season = 1
+    (archive,) = setup.host.managed_subscriptions()
+    setup.config["subscriptions"] = [selection(archive)]
+    setup.show.guids = [NS(id="tmdb://926")]
+    report = setup.run()
+    assert report["rows"][0]["error"] and report["removed"] == 0 and path.exists()
+
+
+@pytest.mark.parametrize("state", ["R", "S"])
+def test_completed_subscription_yields_to_a_current_subscription(setup, finish_subscription, state):
+    path = setup.add(1)
+    finish_subscription()
+    (archive,) = setup.host.managed_subscriptions()
+    setup.config["subscriptions"] = [selection(archive)]
+    with get_session_factory().begin() as session:
+        session.add(
+            Subscribe(
+                name=archive.name,
+                type=archive.type,
+                media_source=archive.media_source,
+                media_id=archive.media_id,
+                season=archive.season,
+                state=state,
+            )
+        )
+    assert not any(completed(sub) for sub in setup.host.managed_subscriptions())
+    assert setup.run()["removed"] == 0 and path.exists()
+    with pytest.raises(Blocked, match="已有在订"):
+        setup.host.get_completed(archive)
+
+
+def test_completed_subscription_retains_mixed_pack_and_clears_independent_watched_file(
+    setup, finish_subscription, monkeypatch
+):
+    first = setup.add(1, torrent="pack-a")
+    second = setup.add(2)
+    third = setup.add(3, watched=False, torrent="pack-a")
+    torrent_manifest(setup, monkeypatch, {"pack-a": [first.name, third.name]})
+    finish_subscription()
+    (archive,) = setup.host.managed_subscriptions()
+    setup.config.update(subscriptions=[selection(archive)], trigger_mode="episodes", episode_threshold=2)
+    initial = setup.run()
+    assert initial["removed"] == 1 and initial["rows"][0]["retained_torrent"]
+    assert not second.exists() and first.exists() and third.exists()
+    setup.episodes[-1] = video(3, third.name)
+    assert setup.run()["removed"] == 0 and first.exists() and third.exists()
+    setup.config["episode_threshold"] = 1
+    assert setup.run()["removed"] == 2 and not first.exists() and not third.exists()
+    assert all((setup.managed_download / path.name).exists() for path in (first, third))
 
 
 def test_real_host_and_hardlinks(setup):
@@ -1398,9 +1531,16 @@ def test_torrent_inventory_change_blocks_before_subscription_advance(setup, monk
     assert report["removed"] == 0 and setup.get().start_episode == 1 and first.exists()
 
 
-def test_torrent_removal_retries_from_journal_without_removing_sources(setup, monkeypatch):
+@pytest.mark.parametrize("archived", [False, True])
+def test_torrent_removal_retries_from_journal_without_removing_sources(
+    setup, monkeypatch, finish_subscription, archived
+):
     first, second = setup.add(1, torrent="pack-a"), setup.add(2, torrent="pack-a")
     torrent_manifest(setup, monkeypatch, {"pack-a": [first.name, second.name]})
+    if archived:
+        finish_subscription()
+        (archive,) = setup.host.managed_subscriptions()
+        setup.config["subscriptions"] = [selection(archive)]
     original = engine.inspect_file
 
     def fail_second(record, *args, **kwargs):

@@ -48,7 +48,7 @@ def test_loader(ui_nodes):
         assert tab["props"]["aria-controls"] == panel["props"]["id"]
         assert panel["props"]["aria-labelledby"] == tab["props"]["id"]
         assert panel["content"][0]["props"]["model"] == field
-    assert any(item["text"] == "暂无可管理的在订剧季。" for item in settings)
+    assert any(item["text"] == "暂无可管理的剧季。" for item in settings)
     assert plugin.get_service() == []
     assert {route["path"] for route in plugin.get_api()} == {"/run-once", "/run-status"}
     plugin.init_plugin({"enabled": True})

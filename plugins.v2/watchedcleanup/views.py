@@ -3,7 +3,7 @@
 from json import dumps
 
 from .engine import execution_result
-from .evidence import selection
+from .evidence import completed, selection
 
 DEFAULTS = {
     "enabled": False,
@@ -63,10 +63,11 @@ def alert(text, kind="info", **props):
 
 
 def sub_item(sub):
-    props = {"subtitle": f"从第 {sub.start_episode or 1} 集开始 · 共 {sub.total_episode or '未知'} 集"}
+    status = "已完成" if completed(sub) else f"从第 {sub.start_episode or 1} 集开始"
+    props = {"subtitle": f"{status} · 共 {sub.total_episode or '未知'} 集"}
     if sub.poster and sub.poster.startswith(("https://", "http://")):
         props["prependAvatar"] = sub.poster
-    return {"title": f"{sub.name}  S{sub.season:02} · #{sub.id}", "value": selection(sub), "props": props}
+    return {"title": f"{sub.name}  S{sub.season:02}", "value": selection(sub), "props": props}
 
 
 def form_label(text, css="text-body-2"):
@@ -76,7 +77,7 @@ def form_label(text, css="text-body-2"):
 def subscription_picker(subs):
     """使用宿主的多选按钮组，把现有订阅标识原样写回配置。"""
     if not subs:
-        return [form_label("暂无可管理的在订剧季。", "text-body-2 text-medium-emphasis")]
+        return [form_label("暂无可管理的剧季。", "text-body-2 text-medium-emphasis")]
 
     cards = []
     for sub in subs:
@@ -96,9 +97,10 @@ def subscription_picker(subs):
                 "style": "width:32px;height:44px;flex:none;overflow:hidden",
             },
         )
-        progress = f"S{sub.season:02} · 从 E{sub.start_episode or 1:02} 开始"
-        # FormRender 将 show 作为表达式处理。只把剧名和季号作为 JSON 字符串字面量插入。
-        search_text = dumps(f"{sub.name.lower()} s{sub.season:02} 第{sub.season}季")
+        status = "已完成" if completed(sub) else f"从 E{sub.start_episode or 1:02} 开始"
+        progress = f"S{sub.season:02} · {status}"
+        # FormRender 将 show 作为表达式处理。搜索文本以 JSON 字符串字面量插入。
+        search_text = dumps(f"{sub.name.lower()} s{sub.season:02} 第{sub.season}季 {status.lower()}")
         visible = f'{search_text}.includes(String(subscription_filter || "").trim().toLowerCase())'
         selected = f'(subscriptions || []).includes("{item["value"]}")'
         cards.append(
@@ -305,7 +307,7 @@ def form(servers, roots, subs):
                         min=1,
                         max=99999,
                         suffix="集",
-                        hint="从订阅起始集算起，同一集的不同版本只计一次。",
+                        hint="按在订起始集或完成历史的剧集范围统计，同一集的不同版本只计一次。",
                         persistentHint=True,
                     ),
                 ],
@@ -348,7 +350,7 @@ def form(servers, roots, subs):
                 persistentHint=True,
             ),
         ),
-        section("在订剧集", "television-guide", *subscription_picker(subs)),
+        section("管理剧季", "television-guide", *subscription_picker(subs)),
         section(
             "通知与首次检查",
             "bell-outline",
@@ -591,6 +593,8 @@ def series_panel(report, row):
     ]
     episodes = {n for item in files for n in range(item["first"], item["last"] + 1)}
     items = [label(row["name"], "text-body-2 font-weight-medium")]
+    if row.get("completed"):
+        items.append(chip("已完成订阅", "check-circle-outline", "secondary"))
     if episodes:
         items.append(
             chip(f"{'可清理' if preview else '移除'} {len(episodes)} 集", "television-play", "secondary")
@@ -635,6 +639,7 @@ def report_heading(report):
 
 
 def subscription_card(sub):
+    status = "已完成" if completed(sub) else f"起订 E{sub.start_episode or 1:02}"
     poster = sub.poster if sub.poster and sub.poster.startswith(("https://", "http://")) else None
     thumbnail = (
         node("VImg", src=poster, cover=True, width=30, height=40, alt="")
@@ -673,7 +678,7 @@ def subscription_card(sub):
                         children=[
                             label(sub.name, "text-body-2 font-weight-medium text-truncate"),
                             label(
-                                f"S{sub.season:02} · 起订 E{sub.start_episode or 1:02}",
+                                f"S{sub.season:02} · {status}",
                                 "text-caption text-medium-emphasis",
                             ),
                         ],

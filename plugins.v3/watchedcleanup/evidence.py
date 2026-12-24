@@ -23,28 +23,31 @@ def activity(sub):
     return getattr(sub, "activity_key", getattr(sub, "date", None))
 
 
+def completed(sub):
+    return getattr(sub, "state", None) == "completed"
+
+
 def selection(sub):
     """绑定活动身份，防止整数 ID 重用或用户换季后继承删除权限。"""
-    return digest(
-        [
-            sub.id,
-            activity(sub),
-            str(sub.media_source),
-            sub.media_id,
-            sub.season,
-            sub.episode_group,
-            getattr(sub, "owner_identity", None),
-            sub.username,
-        ]
-    )
+    values = [
+        sub.id,
+        activity(sub),
+        str(sub.media_source),
+        sub.media_id,
+        sub.season,
+        sub.episode_group,
+        getattr(sub, "owner_identity", None),
+        sub.username,
+    ]
+    return digest(["completed", sub.date, *values] if completed(sub) else values)
 
 
 def eligible(sub):
     return bool(
         sub
-        and sub.state == "R"
+        and sub.state in ("R", "completed")
         and sub.type == "电视剧"
-        and activity(sub)
+        and (sub.date if completed(sub) else activity(sub))
         and sub.media_source
         and sub.media_id
         and (sub.season or 0) > 0

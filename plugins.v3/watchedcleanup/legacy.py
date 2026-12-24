@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from app.db.models.subscribe import Subscribe
 from app.schemas.event import SubscribeModifiedEventData
 from app.schemas.types import EventType
-from sqlalchemy import or_, select, update
+from sqlalchemy import String, case, cast, or_, select, update
 
 from .evidence import eligible, snapshot
 from .platform import V3, logger
@@ -40,6 +40,27 @@ def legacy_identity(row):
             if value := getattr(row, field, None):
                 return provider, str(value)
     return None, None
+
+
+def media_columns(model):
+    """Expose the same canonical identity as legacy_identity for a SQL comparison."""
+    providers = {
+        provider: getattr(model, field) for provider, field in LEGACY_IDS.items() if hasattr(model, field)
+    }
+    sources, ids = [], []
+    if hasattr(model, "media_source"):
+        source, media_id = model.media_source, model.media_id
+        has_source = source.is_not(None) & (source != "")
+        has_id = media_id.is_not(None) & (media_id != "")
+        sources.append((has_source & has_id, case((source == "tmdb", "themoviedb"), else_=source)))
+        ids.append((has_source & has_id, media_id))
+        sources.append((has_source | has_id, None))
+        ids.append((has_source | has_id, None))
+    for provider, column in providers.items():
+        present = column != ("" if provider == "douban" else 0)
+        sources.append((present, provider))
+        ids.append((present, cast(column, String)))
+    return case(*sources), case(*ids)
 
 
 def normalize_row(row):

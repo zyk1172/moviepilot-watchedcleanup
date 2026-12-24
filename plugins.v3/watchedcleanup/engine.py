@@ -10,7 +10,17 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from .evidence import PlexShowMissing, Record, current_record, digest, eligible, folder, selection
+from .evidence import (
+    PlexShowMissing,
+    Record,
+    completed,
+    current_record,
+    digest,
+    eligible,
+    folder,
+    selection,
+    snapshot,
+)
 from .moviepilot import TorrentInventory
 from .storage import Blocked, directory, disk_rows, inspect_file, measure, translate, volumes
 
@@ -183,10 +193,10 @@ class Cleanup:
             return
         selected = config.get("subscriptions")
         if not isinstance(selected, list) or not selected:
-            raise Blocked("尚未勾选在订剧集")
+            raise Blocked("尚未勾选要管理的剧季")
         self.plex = None
         found = set()
-        for sub in self.host.subscriptions():
+        for sub in self.host.managed_subscriptions():
             if not eligible(sub) or (key := selection(sub)) not in selected:
                 continue
             found.add(key)
@@ -196,6 +206,7 @@ class Cleanup:
                 "old": start,
                 "new": start,
                 "key": key,
+                "completed": completed(sub),
                 "files": [],
                 "note": "",
                 "error": "",
@@ -208,7 +219,7 @@ class Cleanup:
             if not self.active():
                 break
         if set(selected) - found:
-            self.report["errors"].append("部分勾选的订阅已结束、暂停或身份变化，已跳过")
+            self.report["errors"].append("部分勾选的剧季已暂停、移除或身份变化，已跳过")
 
     def connect_plex(self):
         if self.plex is None:
@@ -271,6 +282,27 @@ class Cleanup:
         else:
             watch = None
 
+        if completed(sub):
+            tasks, packs = self.plan_completed(sub, row, records, entries, owners, frontier)
+            first = start
+        else:
+            tasks, packs, first = self.plan_active(
+                sub, row, records, entries, owners, frontier, by_episode, present
+            )
+        if watch:
+            # 保留已看依据对应的库文件至最后，避免 Plex 自动扫描让剩余操作失去进度依据。
+            tasks.sort(key=lambda task: any(entry["id"] == watch["id"] for entry in task["group"]))
+        return {
+            "old": start,
+            "new": first,
+            "scope": self.scope,
+            "watch": watch,
+            "tasks": tasks,
+            "packs": packs,
+        }
+
+    def plan_active(self, sub, row, records, entries, owners, frontier, by_episode, present):
+        start = sub.start_episode or 1
         tasks, included = [], set()
         inventories = TorrentInventory()
         first = start
@@ -312,18 +344,44 @@ class Cleanup:
             included.update(task["record"]["dest"] for task in batch)
             first += 1
 
-        tasks, packs, first = self.keep_complete_packs(tasks, row, inventories.manifests, first)
-        if watch:
-            # 保留已看依据对应的库文件至最后，避免 Plex 自动扫描让剩余操作失去进度依据。
-            tasks.sort(key=lambda task: any(entry["id"] == watch["id"] for entry in task["group"]))
-        return {
-            "old": start,
-            "new": first,
-            "scope": self.scope,
-            "watch": watch,
-            "tasks": tasks,
-            "packs": packs,
-        }
+        return self.keep_complete_packs(tasks, row, inventories.manifests, first)
+
+    def plan_completed(self, sub, row, records, entries, owners, frontier):
+        """完成历史没有起始集可推进，各独立文件或种子按自己的范围核对。"""
+        start = sub.start_episode or 1
+        inventories = TorrentInventory()
+        tasks, groups = [], defaultdict(list)
+        if frontier < start:
+            return tasks, []
+        for matches in sorted(records.values(), key=lambda batch: (min(r.first for r in batch), batch[0].dest)):
+            if not any(start <= record.first <= record.last <= frontier for record in matches):
+                continue
+            try:
+                record = current_record(matches)
+                if not start <= record.first <= record.last <= frontier:
+                    continue
+                task = self.library_task(sub, record, entries, owners, frontier, inventories)
+            except (Blocked, OSError) as exc:
+                row["note"] = reason(exc)
+                if isinstance(exc, PackRetained):
+                    row["retained_torrent"] = True
+                continue
+            if task["torrent"]:
+                groups[tuple(task["torrent"])].append(task)
+            elif not task["absent"]:
+                tasks.append(task)
+        packs = []
+        for torrent, members in groups.items():
+            if all(task["absent"] for task in members):
+                continue
+            videos = inventories.manifests[torrent]
+            if videos != {task["record"]["src"] for task in members}:
+                row["retained_torrent"] = True
+                row["note"] = "整包保留：种子内仍有未看完或尚未核实的分集。"
+                continue
+            tasks.extend(members)
+            packs.append({"torrent": list(torrent), "videos": sorted(videos)})
+        return tasks, packs
 
     def check_unrecorded(self, episode, choices):
         for entry in choices:
@@ -452,9 +510,18 @@ class Cleanup:
     def current(self, sub, start):
         if not self.active():
             raise Blocked("任务已停止或插件配置已更改")
-        latest = self.host.get(sub.id)
-        if not eligible(latest) or selection(latest) != selection(sub) or (latest.start_episode or 1) != start:
-            raise Blocked("订阅状态或起始集已变化")
+        if completed(sub):
+            latest = self.host.get_completed(sub)
+            if not eligible(latest) or snapshot(latest) != snapshot(sub):
+                raise Blocked("订阅完成历史已变化")
+        else:
+            latest = self.host.get(sub.id)
+            if (
+                not eligible(latest)
+                or selection(latest) != selection(sub)
+                or (latest.start_episode or 1) != start
+            ):
+                raise Blocked("订阅状态或起始集已变化")
         if self.host.directories(self.config) != (self.roots, self.downloads):
             raise Blocked("媒体库或下载目录配置已变化")
         return latest
@@ -496,7 +563,10 @@ class Cleanup:
     def process(self, sub, row, episode_limit):
         key = "pending-" + selection(sub)
         pending = self.journal.read(key, None)
-        retry = bool(pending and row["old"] == pending["new"])
+        archived = completed(sub)
+        retry = bool(pending and (archived or row["old"] == pending["new"]))
+        if archived and retry and pending.get("target") != snapshot(sub):
+            raise Blocked("待恢复记录与订阅完成历史不一致")
         if retry:
             self.connect_plex()
             if pending["scope"] != self.scope:
@@ -559,12 +629,16 @@ class Cleanup:
                     self.host.check_record(sub, record)
                 else:
                     self.check_task(sub, task)
+            if archived:
+                plan["target"] = snapshot(sub)
             if plan["tasks"]:
                 self.journal.write(key, plan)
             self.current(sub, row["old"])
-            self.host.advance(sub, plan["new"])
+            if not archived:
+                self.host.advance(sub, plan["new"])
         updated = self.current(sub, plan["new"])
-        row["committed"] = True
+        if not archived:
+            row["committed"] = True
         self.verify_packs(updated, plan, retry=retry)
         unchecked_packs = defaultdict(list)
         for task in plan["tasks"]:
@@ -612,11 +686,12 @@ class Cleanup:
                     self.plex.refresh(folders)
                 except Exception as exc:
                     self.report["errors"].append("Plex 刷新失败 " + reason(exc))
-            try:
-                self.host.refresh(self.current(updated, plan["new"]))
-            except Exception as exc:
-                row["progress_error"] = PROGRESS_FAILURE + reason(exc)
-                self.report["errors"].append(row["progress_error"])
+            if not archived:
+                try:
+                    self.host.refresh(self.current(updated, plan["new"]))
+                except Exception as exc:
+                    row["progress_error"] = PROGRESS_FAILURE + reason(exc)
+                    self.report["errors"].append(row["progress_error"])
 
     def already_absent(self, task, path):
         if task["root"] not in self.mounts or list(measure(task["root"]).identity) != task["mount"]:
