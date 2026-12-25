@@ -7,14 +7,18 @@ from inspect import signature
 from pathlib import Path, PurePosixPath
 
 from app.chain.subscribe import SubscribeChain
+from app.db.models.subscribe import Subscribe
+from app.db.models.subscribehistory import SubscribeHistory
+from app.db.models.transferhistory import TransferHistory
 from app.schemas.types import MediaType, SystemConfigKey
-from sqlalchemy import select
+from sqlalchemy import String, cast, func, select
 
 from .evidence import PlexEvidence, current_record, eligible, record_for, snapshot
 from .legacy import (
     advance_legacy,
     get_session_factory,
     legacy_identity,
+    media_columns,
     normalize_row,
     select_media,
     v2_subscription,
@@ -40,8 +44,6 @@ if V3:
 else:
     from app.db.downloadhistory_oper import DownloadHistoryOper
     from app.db.models.downloadhistory import DownloadHistory
-    from app.db.models.subscribe import Subscribe
-    from app.db.models.transferhistory import TransferHistory
     from app.db.subscribe_oper import SubscribeOper
 
     REBASE_SUPPORTED = False
@@ -84,6 +86,65 @@ class MoviePilot:
         rows = SubscribeOper().list(state="R")
         subscriptions = rows if V3 else map(normalize_row, rows)
         return [sub for sub in subscriptions if eligible(sub)]
+
+    def managed_subscriptions(self):
+        active = self.subscriptions()
+        with get_session_factory()() as session:
+            # 用实际保存的季号筛选成功整理的本地视频记录。Plex 和文件在清理时复核。
+            history, transfer = SubscribeHistory, TransferHistory
+            if V3:
+                identity = (transfer.media_source == history.media_source) & (
+                    transfer.media_id == history.media_id
+                )
+            else:
+                source, media_id = media_columns(history)
+                transfer_source, transfer_id = media_columns(transfer)
+                identity = (source == transfer_source) & (media_id == transfer_id)
+            match = select(transfer.id).where(
+                identity,
+                transfer.type == history.type,
+                transfer.status.is_(True),
+                transfer.dest_storage == "local",
+                transfer.src != "",
+                transfer.dest != "",
+                transfer.episodes != "",
+                transfer.seasons.like("S%"),
+                func.ltrim(func.substr(transfer.seasons, 2), "0") == cast(history.season, String),
+                func.coalesce(transfer.episode_group, "") == func.coalesce(history.episode_group, ""),
+            )
+            query = (
+                select(history)
+                .where(history.type == MediaType.TV.value, history.season > 0, match.exists())
+                .order_by(history.date.desc(), history.id.desc())
+            )
+            current = session.scalars(select(Subscribe).where(Subscribe.type == MediaType.TV.value))
+            active_seasons = {(*legacy_identity(sub), sub.season) for sub in current}
+            seen = set()
+            for row in session.scalars(query):
+                sub = self.completed_target(row)
+                season = (sub.media_source, sub.media_id, sub.season)
+                key = (*season, sub.episode_group or "")
+                if eligible(sub) and season not in active_seasons and key not in seen:
+                    active.append(sub)
+                    seen.add(key)
+        return active
+
+    @staticmethod
+    def completed_target(row):
+        sub = normalize_row(row)
+        if sub:
+            sub.state = "completed"
+            sub.manual_total_episode = None
+        return sub
+
+    def get_completed(self, sub):
+        with get_session_factory()() as session:
+            active = select_media(Subscribe, sub).where(
+                Subscribe.type == MediaType.TV.value, Subscribe.season == sub.season
+            )
+            if session.scalar(active.limit(1)) is not None:
+                raise Blocked("该剧季已有在订记录")
+            return self.completed_target(session.get(SubscribeHistory, sub.id))
 
     @staticmethod
     def plex(config):

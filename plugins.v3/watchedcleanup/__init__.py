@@ -39,9 +39,9 @@ class WatchedCleanup(_PluginBase):
     """定时检查触发条件，按同季观看进度推进订阅并移除符合条件的文件。"""
 
     plugin_name = "已看剧集清理"
-    plugin_desc = "按存储或在库集数条件，依据 Plex 已看进度推进订阅并清理媒体库剧集。"
+    plugin_desc = "按存储或在库集数条件，依据 Plex 已看进度管理在订与已完成剧季，清理媒体库文件。"
     plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.2.9"
+    plugin_version = "1.3.0"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"
@@ -312,7 +312,7 @@ class WatchedCleanup(_PluginBase):
         try:
             host = MoviePilot(self.systemconfig)
             roots, _ = host.choices()
-            subs = host.subscriptions()
+            subs = host.managed_subscriptions()
             servers = list(MediaServerHelper().get_services(type_filter="plex"))
         except Exception as exc:
             logger.warning(f"已看剧集清理读取设置选项失败 {reason(exc)}")
@@ -329,7 +329,7 @@ class WatchedCleanup(_PluginBase):
             logger.warning(f"已看剧集清理读取报告失败 {reason(exc)}")
         try:
             host = MoviePilot(self.systemconfig)
-            subs = host.subscriptions()
+            subs = host.managed_subscriptions()
             if not self._config.get("roots"):
                 return disks, subs, history, manual
             roots, _ = host.directories(self._config)

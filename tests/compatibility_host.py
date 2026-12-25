@@ -174,6 +174,42 @@ def test_install_preview_and_execute_preserve_original(installation):
         host.advance(sub, 4)
 
 
+def test_manages_completed_subscription_from_host_history(installation):
+    from app.db.models.subscribe import Subscribe
+    from app.db.models.subscribehistory import SubscribeHistory
+    from app.plugins.watchedcleanup.evidence import completed, selection
+    from app.plugins.watchedcleanup.legacy import get_session_factory
+
+    plugin, host, sub, target, source, spare, _ = installation
+    with get_session_factory().begin() as db:
+        row = db.get(Subscribe, sub.id)
+        payload = {
+            column.key: getattr(row, column.key)
+            for column in SubscribeHistory.__table__.columns
+            if column.key != "id" and hasattr(row, column.key)
+        }
+        history = SubscribeHistory(**(payload | {"date": "2026-02-01 00:00:00"}))
+        db.add(history)
+        db.delete(row)
+        db.flush()
+        hid = history.id
+    archive = next(
+        candidate for candidate in host.managed_subscriptions() if completed(candidate) and candidate.id == hid
+    )
+    assert selection(archive) != selection(sub)
+    assert "已完成" in str(plugin.get_form())
+    assert plugin.check()["removed"] == 0 and target.exists()
+    plugin.init_plugin(dict(plugin._config, subscriptions=[selection(archive)]))
+    checked = plugin.preview_once()
+    assert checked["planned"] == 1 and target.exists(), checked
+    result = plugin.check()
+    assert result["removed"] == 1 and not result["errors"], result
+    assert result["rows"][0]["completed"] and not result["rows"][0].get("committed")
+    assert not target.exists() and source.exists() and spare.exists() and host.get(sub.id) is None
+    with get_session_factory()() as db:
+        assert db.get(SubscribeHistory, hid).start_episode == 1
+
+
 def test_manual_queue_on_hosts_without_one_shot_scheduler(installation, monkeypatch):
     from threading import Event
 
