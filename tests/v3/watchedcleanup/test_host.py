@@ -9,7 +9,7 @@ from app.runtime.extensions.plugin.loader import PluginLoader
 from app.sdk.plugin import _PluginBase
 from app.startup.initializers.plugins import _prepare_legacy_plugin_import
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_loader(ui_nodes):

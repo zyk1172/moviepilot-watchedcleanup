@@ -9,7 +9,7 @@ from unittest.mock import Mock
 import pytest
 from app.testing import bootstrap
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 V3 = find_spec("app.sdk") is not None
 MEDIA_IDS = count(4521)
 

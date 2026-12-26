@@ -16,6 +16,8 @@ def main():
     legacy = ROOT / "plugins.v2" / "watchedcleanup"
     metadata = json.loads((ROOT / "package.v3.json").read_text())
     metadata["WatchedCleanup"]["system_version"] = ">=2.14.6,<3"
+    # The official V2 index has no plugin_readme field; keep it V3-only.
+    metadata["WatchedCleanup"].pop("plugin_readme", None)
     payload = {legacy / path.name: path.read_bytes() for path in latest.glob("*.py")}
     payload[ROOT / "package.v2.json"] = (json.dumps(metadata, ensure_ascii=False, indent=2) + "\n").encode()
     for path, data in payload.items():

@@ -37,7 +37,7 @@ jobs:
         env:
           PYTHONDONTWRITEBYTECODE: '1'
           PYTHONPATH: ${{ github.workspace }}/.host
-        run: .host/.venv/bin/python -m pytest -p tests.conftest -q tests
+        run: .host/.venv/bin/python -m pytest -p tests.conftest -q tests/v3/watchedcleanup
 
   compatibility:
     runs-on: ubuntu-latest
@@ -82,4 +82,4 @@ jobs:
           DB_TYPE: sqlite
           PYTHONDONTWRITEBYTECODE: '1'
           PYTHONPATH: '.'
-        run: .venv/bin/python -m pytest --noconftest -p tests.conftest -q ../tests/compatibility_host.py
+        run: .venv/bin/python -m pytest --noconftest -p tests.conftest -q ../tests/v3/watchedcleanup/compatibility_host.py

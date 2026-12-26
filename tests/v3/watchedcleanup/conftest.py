@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from app.testing.bootstrap import prepare_v3_backend
 
-prepare_v3_backend(Path(__file__).resolve().parents[1])
+prepare_v3_backend(Path(__file__).resolve().parents[3])
 
 
 @pytest.fixture

@@ -23,6 +23,8 @@
       "v1.1.0": "新增手动执行和可清理文件检查，按摘要、状态和分组明细展示清理结果。",
       "v1.0.1": "增加显式启用和停用按钮，支持搜索并点击订阅小卡片多选。",
       "v1.0.0": "支持按卷检测、指定 Plex 用户、订阅勾选、可清理文件检查、失败恢复与空间复测。"
-    }
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/jxxghp/MoviePilot-Plugins/main/plugins.v3/watchedcleanup/README.md",
+    "release": true
   }
 }
