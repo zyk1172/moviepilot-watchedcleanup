@@ -1,6 +1,5 @@
 """Run explicitly from a pinned MoviePilot checkout using its own pytest plugin."""
 
-from importlib.util import find_spec
 from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,18 +9,9 @@ import pytest
 from app.testing import bootstrap
 
 ROOT = Path(__file__).resolve().parents[3]
-V3 = find_spec("app.sdk") is not None
 MEDIA_IDS = count(4521)
 
-if V3:
-    bootstrap.prepare_v3_backend(ROOT)
-else:
-    bootstrap.prepare_v2_backend(ROOT)
-
-    # V2's testing bootstrap exposes top-level plugin packages. Its production loader uses this namespace.
-    from app import plugins
-
-    plugins.__path__.insert(0, str(ROOT / "plugins.v2"))
+bootstrap.prepare_v3_backend(ROOT)
 
 
 @pytest.fixture
@@ -31,9 +21,9 @@ def installation(tmp_path, monkeypatch):
 
     from app.db.models.subscribe import Subscribe
     from app.db.models.transferhistory import TransferHistory
+    from app.db.session import get_session_factory
     from app.plugins.watchedcleanup import WatchedCleanup
     from app.plugins.watchedcleanup.evidence import selection
-    from app.plugins.watchedcleanup.legacy import get_session_factory
     from app.plugins.watchedcleanup.moviepilot import MoviePilot
     from app.plugins.watchedcleanup.storage import Blocked
 
@@ -47,8 +37,6 @@ def installation(tmp_path, monkeypatch):
 
     media_id = next(MEDIA_IDS)
     identity = {"media_source": "themoviedb", "media_id": str(media_id)}
-    if not hasattr(Subscribe, "media_source"):
-        identity = {"tmdbid": media_id}
     with get_session_factory().begin() as db:
         sub = Subscribe(
             name="测试剧集",
@@ -81,7 +69,7 @@ def installation(tmp_path, monkeypatch):
         )
 
     plugin = WatchedCleanup()
-    index = ROOT / ("package.v3.json" if V3 else "package.v2.json")
+    index = ROOT / "package.v3.json"
     assert plugin.plugin_version == json.loads(index.read_text())["WatchedCleanup"]["version"]
     plugin.systemconfig = SimpleNamespace(
         get=lambda _: [
@@ -177,8 +165,8 @@ def test_install_preview_and_execute_preserve_original(installation):
 def test_manages_completed_subscription_from_host_history(installation):
     from app.db.models.subscribe import Subscribe
     from app.db.models.subscribehistory import SubscribeHistory
+    from app.db.session import get_session_factory
     from app.plugins.watchedcleanup.evidence import completed, selection
-    from app.plugins.watchedcleanup.legacy import get_session_factory
 
     plugin, host, sub, target, source, spare, _ = installation
     with get_session_factory().begin() as db:
@@ -226,5 +214,5 @@ def test_manual_queue_on_hosts_without_one_shot_scheduler(installation, monkeypa
         completed.set()
 
     monkeypatch.setattr(plugin, "_execute", execute)
-    assert plugin.queue_once()["data"]["queued"]
+    assert plugin.queue_once().data.queued
     assert completed.wait(2) and calls == [(True, True, "manual")]

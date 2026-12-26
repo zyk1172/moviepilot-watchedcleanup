@@ -32,7 +32,7 @@ jobs:
         run: |
           .host/.venv/bin/ruff check plugins.v3 plugins.v2 scripts tests
           .host/.venv/bin/ruff format --check plugins.v3 plugins.v2 scripts tests
-          .host/.venv/bin/python scripts/sync-v2.py --check
+          .host/.venv/bin/python scripts/check-metadata.py
       - name: Test plugin in isolated V3 host
         env:
           PYTHONDONTWRITEBYTECODE: '1'
@@ -48,9 +48,8 @@ jobs:
         include:
           - { host: v2.14.6, python: '3.12', generation: v2 }
           - { host: v2.15.6, python: '3.12', generation: v2 }
-          - { host: v3.0.0, python: '3.14', generation: v3 }
-          - { host: v3.1.0, python: '3.14', generation: v3 }
-          - { host: v3.2.0, python: '3.14', generation: v3 }
+          - { host: v3.3.1, python: '3.14', generation: v3 }
+          - { host: v3, python: '3.14', generation: v3 }
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,4 +81,4 @@ jobs:
           DB_TYPE: sqlite
           PYTHONDONTWRITEBYTECODE: '1'
           PYTHONPATH: '.'
-        run: .venv/bin/python -m pytest --noconftest -p tests.conftest -q ../tests/v3/watchedcleanup/compatibility_host.py
+        run: .venv/bin/python -m pytest --noconftest -p tests.conftest -q ../tests/${{ matrix.generation }}/watchedcleanup/compatibility_host.py

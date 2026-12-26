@@ -17,10 +17,10 @@ from app.db.models.subscribe import Subscribe
 from app.db.models.subscribehistory import SubscribeHistory
 from app.db.models.transferhistory import TransferHistory
 from app.db.oper.subscribe import SubscribeOper
+from app.db.session import get_session_factory
 from app.plugins.watchedcleanup import WatchedCleanup, engine, moviepilot, storage, views
 from app.plugins.watchedcleanup.engine import Cleanup, Journal
 from app.plugins.watchedcleanup.evidence import completed, selection
-from app.plugins.watchedcleanup.legacy import get_session_factory
 from app.plugins.watchedcleanup.moviepilot import MoviePilot
 from app.plugins.watchedcleanup.storage import Blocked
 from app.schemas.types import MediaType
@@ -794,25 +794,25 @@ def test_detail_actions_respect_threshold_preview_and_busy_status(setup, monkeyp
     plugin.init_plugin(dict(setup.config, dry_run=True))
     setup.pressure["percent"] = 85
 
-    assert plugin.queue_once(preview=False)["data"]["queued"]
-    assert not plugin.queue_once(preview=False)["data"]["queued"]
-    assert plugin.run_status()["data"]["queued"]
+    assert plugin.queue_once(preview=False).data.queued
+    assert not plugin.queue_once(preview=False).data.queued
+    assert plugin.run_status().data.queued
     assert plugin.check() is None
     func, kwargs = jobs.pop()
     below_threshold = func(**kwargs)
     assert below_threshold["planned"] == 0 and below_threshold["trigger"] == "manual"
     assert path.exists() and setup.get().start_episode == 1
 
-    assert plugin.queue_once()["data"]["queued"]
+    assert plugin.queue_once().data.queued
     func, kwargs = jobs.pop()
     preview = func(**kwargs)
     assert preview["planned"] == 1 and preview["preview"]
     assert path.exists() and setup.get().start_episode == 1
-    assert not plugin.run_status()["data"]["queued"]
+    assert not plugin.run_status().data.queued
 
     setup.pressure["percent"] = 91
     plugin.init_plugin(dict(setup.config, dry_run=False))
-    assert plugin.queue_once(preview=False)["data"]["queued"]
+    assert plugin.queue_once(preview=False).data.queued
     func, kwargs = jobs.pop()
     assert func(**kwargs)["removed"] == 1
     assert not path.exists()
@@ -829,7 +829,7 @@ def test_manual_job_canceled_on_configuration_reload(setup, monkeypatch):
     func = schedule.call_args.args[1]
     plugin.init_plugin(dict(setup.config, enabled=False))
     assert func(**schedule.call_args.kwargs) is None
-    assert not plugin.run_status()["data"]["queued"]
+    assert not plugin.run_status().data.queued
 
 
 def test_manual_routes_require_superuser(setup, monkeypatch):
