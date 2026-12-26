@@ -57,6 +57,11 @@ def progress_failures(report):
     return pending
 
 
+def run_errors(report):
+    """Collect the run and subscription diagnostics kept in the report and logs."""
+    return report.get("errors", []) + [row["error"] for row in report.get("rows", []) if row.get("error")]
+
+
 def execution_result(report):
     return not report.get("preview") and (
         bool(report.get("removed"))

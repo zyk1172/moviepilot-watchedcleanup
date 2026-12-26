@@ -21,6 +21,7 @@ from .engine import (
     progress_failures,
     reason,
     remeasure,
+    run_errors,
 )
 from .evidence import selection
 from .moviepilot import MoviePilot
@@ -56,7 +57,7 @@ class WatchedCleanup(_PluginBase):
     plugin_name = "已看剧集清理"
     plugin_desc = "按存储或在库集数条件，依据 Plex 已看进度管理在订与已完成剧季，清理媒体库文件。"
     plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.3.1"
+    plugin_version = "1.3.2"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"
@@ -70,12 +71,14 @@ class WatchedCleanup(_PluginBase):
         self._run_gate = Lock()
         self._running = False
         self._manual_ticket = None
+        self._manual_missing_report = False
         self._local_jobs = {}
 
     def init_plugin(self, config=None):
         with self._run_gate:
             self._cancel_local_jobs()
             self._manual_ticket = None
+            self._manual_missing_report = False
             self._config = {**deepcopy(views.DEFAULTS), **deepcopy(config or {})}
             self._stopped = False
         self._trigger = None
@@ -173,6 +176,7 @@ class WatchedCleanup(_PluginBase):
                 return Response[QueueData](success=True, message="已有任务在处理", data=QueueData(queued=False))
             ticket = uuid4().hex
             self._manual_ticket = ticket
+            self._manual_missing_report = False
             is_preview = preview or self._config.get("dry_run") is not False
 
         name = "检查可清理文件" if is_preview else "手动清理"
@@ -182,6 +186,7 @@ class WatchedCleanup(_PluginBase):
             with self._run_gate:
                 if self._manual_ticket == ticket:
                     self._manual_ticket = None
+                    self._manual_missing_report = True
             logger.warning("已看剧集清理调度器未能接受手动任务")
             raise HTTPException(503, "本次任务暂未提交")
         return Response[QueueData](success=True, message="任务已提交", data=QueueData(queued=True))
@@ -192,7 +197,9 @@ class WatchedCleanup(_PluginBase):
             return Response[RunStatusData](
                 success=True,
                 data=RunStatusData(
-                    running=self._running, queued=bool(self._manual_ticket) and not self._running
+                    running=self._running,
+                    queued=bool(self._manual_ticket) and not self._running,
+                    error=views.MANUAL_FAILURE if self._manual_missing_report else "",
                 ),
             )
 
@@ -214,6 +221,7 @@ class WatchedCleanup(_PluginBase):
             self._cancel_local_jobs()
             self._stopped = True
             self._manual_ticket = None
+            self._manual_missing_report = False
             self._config = deepcopy(views.DEFAULTS)
 
     def check(self):
@@ -230,12 +238,16 @@ class WatchedCleanup(_PluginBase):
                 return None
             self._running = True
             config = self._config
+        trigger = "manual" if ticket or manual else "scheduled"
+        report = None
         try:
-            trigger = "manual" if ticket or manual else "scheduled"
-            return self._execute(manual, config, trigger)
+            report = self._execute(manual, config, trigger)
+            return report
         finally:
             with self._run_gate:
                 self._running = False
+                if trigger == "manual" and self._config is config:
+                    self._manual_missing_report = report is None
                 if self._manual_ticket == ticket:
                     self._manual_ticket = None
 
@@ -252,8 +264,7 @@ class WatchedCleanup(_PluginBase):
             message = reason(exc)
             logger.error(f"已看剧集清理未能完成 {message}")
             return None
-        errors = report["errors"] + [row["error"] for row in report["rows"] if row["error"]]
-        for message in dict.fromkeys(errors):
+        for message in dict.fromkeys(run_errors(report)):
             logger.warning(f"已看剧集清理 {message}")
         if report["removed"] or progress_failures(report):
             self._schedule(

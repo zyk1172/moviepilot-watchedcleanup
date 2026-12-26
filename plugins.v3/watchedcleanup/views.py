@@ -2,8 +2,10 @@
 
 from json import dumps
 
-from .engine import execution_result
+from .engine import execution_result, run_errors
 from .evidence import completed, selection
+
+MANUAL_FAILURE = "本轮未完成，请查看插件日志"
 
 DEFAULTS = {
     "enabled": False,
@@ -704,17 +706,27 @@ def record_list(history):
     return [panels(records)]
 
 
-def manual_feedback(manual, history):
-    if not manual or execution_result(manual) or (history and manual["time"] < history[0]["time"]):
+def manual_feedback(manual, history, state):
+    """Show the latest manual outcome without including diagnostic details."""
+    if state["running"] or state["queued"]:
         return []
+    if state.get("error"):
+        return [alert(MANUAL_FAILURE, "warning", role="status")]
+    if not manual or (history and manual["time"] < history[0]["time"]):
+        return []
+    feedback = [alert(MANUAL_FAILURE, "warning", role="status")] if run_errors(manual) else []
+    if execution_result(manual):
+        return feedback
     caption = label(report_caption(manual), "text-caption text-medium-emphasis")
     if manual["preview"] and manual["planned"]:
         text = f"检查可清理 {manual['planned']} 集"
     elif manual["preview"] and any(row.get("retained_torrent") for row in manual["rows"]):
         text = "检查结果 · 整包保留"
-    else:
+    elif not feedback:
         return [row_layout(label("本轮无清理结果"), caption)]
-    return [panels([panel(row_layout(label(text), caption), report_details(manual))])]
+    else:
+        return feedback
+    return [*feedback, panels([panel(row_layout(label(text), caption), report_details(manual))])]
 
 
 def page(config, volumes, subs, history, manual, state, plugin_id):
@@ -727,7 +739,7 @@ def page(config, volumes, subs, history, manual, state, plugin_id):
             **{"class": "d-flex flex-column ga-3"},
             children=[
                 controls(config, state, plugin_id),
-                *manual_feedback(manual, history),
+                *manual_feedback(manual, history, state),
                 node(
                     "section",
                     children=[

@@ -561,6 +561,62 @@ def test_empty_runs_and_checks_do_not_accumulate_in_history(setup, monkeypatch):
     plugin.post_message.assert_called_once()
 
 
+@pytest.mark.parametrize("failure", ["plex", "journal"])
+def test_manual_failure_is_visible_without_diagnostics_or_empty_history(setup, monkeypatch, ui_nodes, failure):
+    plugin = WatchedCleanup()
+    plugin.systemconfig = setup.system
+    monkeypatch.setattr(plugin, "get_data_path", lambda: setup.log.path)
+    jobs = []
+
+    def schedule(job, func, name, delay, **kwargs):
+        jobs.append((func, kwargs))
+        return True
+
+    monkeypatch.setattr(plugin, "_schedule", schedule)
+    plugin.init_plugin(setup.config)
+    path = setup.add(1, watched=False)
+
+    assert plugin.queue_once().data.queued
+    callback, kwargs = jobs.pop()
+    if failure == "plex":
+        with monkeypatch.context() as changes:
+            changes.setattr(setup.plex, "sessions", Mock(side_effect=Blocked("内部 Plex 诊断")))
+            assert callback(**kwargs)["rows"][0]["error"] == "内部 Plex 诊断"
+    else:
+        with setup.log.exclusive():
+            assert callback(**kwargs) is None
+        assert plugin.run_status().data.error == views.MANUAL_FAILURE
+
+    page = plugin.get_page()
+    status = next(
+        item
+        for item in ui_nodes(page)
+        if item["component"] == "VAlert" and item["props"].get("role") == "status"
+    )
+    assert status["content"][0]["text"] == views.MANUAL_FAILURE
+    assert "内部 Plex 诊断" not in json.dumps(page, ensure_ascii=False)
+    assert "本轮无清理结果" not in {item["text"] for item in ui_nodes(page)}
+    assert setup.log.read("history", []) == []
+
+    assert plugin.queue_once().data.queued
+    assert not plugin.run_status().data.error
+    assert views.MANUAL_FAILURE not in {item["text"] for item in ui_nodes(plugin.get_page())}
+    callback, kwargs = jobs.pop()
+    report = callback(**kwargs)
+    assert not engine.run_errors(report) and report["planned"] == 0
+    assert "本轮无清理结果" in {item["text"] for item in ui_nodes(plugin.get_page())}
+    assert setup.log.read("history", []) == [] and path.is_file()
+    plugin.stop_service()
+
+
+def test_manual_check_keeps_partial_results_with_failure_status(ui_nodes):
+    manual = dict(engine.new_report(True), planned=1, errors=["内部诊断"])
+    nodes = list(ui_nodes(views.manual_feedback(manual, [], {"queued": False, "running": False})))
+    text = {item["text"] for item in nodes}
+    assert {views.MANUAL_FAILURE, "检查可清理 1 集"} <= text
+    assert "内部诊断" not in text
+
+
 def test_start_episode_advancement_without_files_is_a_record(setup):
     report = engine.new_report(False)
     report["rows"] = [{"old": 8, "new": 10, "committed": True}]
