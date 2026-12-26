@@ -2,8 +2,10 @@
 
 from json import dumps
 
-from .engine import execution_result
+from .engine import execution_result, run_errors
 from .evidence import completed, selection
+
+MANUAL_FAILURE = "本轮未完成，请查看插件日志"
 
 DEFAULTS = {
     "enabled": False,
@@ -320,7 +322,7 @@ def form(servers, roots, subs):
             "power",
             grid(enabled, toggle("dry_run", "仅检查（保留订阅和文件）")),
             alert(
-                "正式清理会移除符合规则的库内视频。其他插件可能联动处理下载原件和任务。",
+                "正式清理会直接移除库内视频。存储允许时请继续做种，启用前请核对其他插件的删除联动。",
                 "warning",
                 show="enabled === true && dry_run === false",
             ),
@@ -355,7 +357,9 @@ def form(servers, roots, subs):
             "通知与首次检查",
             "bell-outline",
             grid(toggle("notify", "发送清理结果通知"), toggle("once", "保存后检查可清理文件")),
-            form_label("检查结果可在插件详情页查看。", "text-caption text-medium-emphasis"),
+            form_label(
+                "首次使用建议保留「仅检查」，保存后到插件详情页核对结果。", "text-caption text-medium-emphasis"
+            ),
         ),
     ]
     return [node("VForm", children=sections, **{"class": "d-flex flex-column ga-3"})], dict(DEFAULTS)
@@ -704,17 +708,27 @@ def record_list(history):
     return [panels(records)]
 
 
-def manual_feedback(manual, history):
-    if not manual or execution_result(manual) or (history and manual["time"] < history[0]["time"]):
+def manual_feedback(manual, history, state):
+    """Show the latest manual outcome without including diagnostic details."""
+    if state["running"] or state["queued"]:
         return []
+    if state.get("error"):
+        return [alert(MANUAL_FAILURE, "warning", role="status")]
+    if not manual or (history and manual["time"] < history[0]["time"]):
+        return []
+    feedback = [alert(MANUAL_FAILURE, "warning", role="status")] if run_errors(manual) else []
+    if execution_result(manual):
+        return feedback
     caption = label(report_caption(manual), "text-caption text-medium-emphasis")
     if manual["preview"] and manual["planned"]:
         text = f"检查可清理 {manual['planned']} 集"
     elif manual["preview"] and any(row.get("retained_torrent") for row in manual["rows"]):
         text = "检查结果 · 整包保留"
-    else:
+    elif not feedback:
         return [row_layout(label("本轮无清理结果"), caption)]
-    return [panels([panel(row_layout(label(text), caption), report_details(manual))])]
+    else:
+        return feedback
+    return [*feedback, panels([panel(row_layout(label(text), caption), report_details(manual))])]
 
 
 def page(config, volumes, subs, history, manual, state, plugin_id):
@@ -727,7 +741,7 @@ def page(config, volumes, subs, history, manual, state, plugin_id):
             **{"class": "d-flex flex-column ga-3"},
             children=[
                 controls(config, state, plugin_id),
-                *manual_feedback(manual, history),
+                *manual_feedback(manual, history, state),
                 node(
                     "section",
                     children=[
