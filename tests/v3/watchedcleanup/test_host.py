@@ -1,9 +1,12 @@
 """用 MoviePilot 3.3.3 原生加载器、数据库和订阅事务测试插件。"""
 
+import ast
 import json
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 from app.runtime.compat.diagnostics import scan_plugin_legacy_imports
 from app.runtime.extensions.plugin.loader import PluginLoader
 from app.sdk.plugin import _PluginBase
@@ -69,3 +72,74 @@ def test_v3_market_candidate(monkeypatch):
     assert candidate["package_version"] == "v3"
     assert candidate["system_version_compatible"]
     assert candidate["path"] == ROOT / "plugins.v3" / "watchedcleanup"
+
+
+def test_v3_production_code_does_not_import_host_models_or_sessions():
+    """Prevent regressions to direct ORM, bare sessions and V2 compatibility imports."""
+    for path in (ROOT / "plugins.v3" / "watchedcleanup").glob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                assert not module.startswith(("app.db.models", "app.db.session", "app.core.", "app.helper."))
+                if module == "app.db":
+                    assert not {alias.name for alias in node.names} & {"SessionFactory", "AsyncSessionFactory"}
+            elif isinstance(node, ast.Import):
+                assert not any(
+                    alias.name.startswith(("app.db.models", "app.db.session")) for alias in node.names
+                )
+
+
+@pytest.mark.parametrize("case", ["complete", "changed", "duplicate", "short", "duplicate-in-page"])
+def test_public_oper_pagination_is_complete_and_rejects_inconsistent_results(case):
+    from app.plugins.watchedcleanup.moviepilot import query_rows
+    from app.plugins.watchedcleanup.storage import Blocked
+
+    def row(i):
+        return SimpleNamespace(id=i)
+
+    class Oper:
+        def query(self, _filters, page):
+            if page.page == 1:
+                return [row(i) for i in range(200)], 201
+            return {
+                "complete": ([row(200)], 201),
+                "changed": ([row(200)], 202),
+                "duplicate": ([row(199)], 201),
+                "short": ([], 201),
+                "duplicate-in-page": ([row(200), row(200)], 201),
+            }[case]
+
+    if case == "complete":
+        assert [r.id for r in query_rows(Oper, None, "test")] == list(range(201))
+    else:
+        with pytest.raises(Blocked):
+            list(query_rows(Oper, None, "test"))
+
+
+def test_api_response_contract():
+    from app.plugins.watchedcleanup import WatchedCleanup
+
+    plugin = WatchedCleanup()
+    plugin.init_plugin()
+    routes = {route["path"]: route for route in plugin.get_api()}
+    status = plugin.run_status()
+    data = status.model_dump()
+    assert set(data) == {"success", "message", "data"}
+    assert data == {"success": True, "message": "", "data": {"running": False, "queued": False, "error": ""}}
+    assert routes["/run-status"]["response_model"].model_validate(data).model_dump() == data
+    assert (
+        routes["/run-once"]["response_model"]
+        .model_validate({"success": True, "message": "queued", "data": {"queued": True}})
+        .data.queued
+    )
+    assert all(route["dependencies"] for route in routes.values())
+    plugin.stop_service()
+
+
+def test_unsupported_host_has_no_unsafe_mutation_fallback(monkeypatch):
+    from app.plugins.watchedcleanup import moviepilot
+    from app.plugins.watchedcleanup.storage import Blocked
+
+    monkeypatch.setattr(moviepilot.SyncSubscriptionMutationService, "update", lambda *_args, **_kwargs: None)
+    with pytest.raises(Blocked, match="V3.3.1"):
+        moviepilot.MoviePilot(None)

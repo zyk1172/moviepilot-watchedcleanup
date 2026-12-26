@@ -5,9 +5,10 @@ from threading import Lock, Timer
 from typing import Annotated
 from uuid import uuid4
 
+from app.schemas import Response
 from apscheduler.triggers.cron import CronTrigger
 from fastapi import Body, Depends, HTTPException
-from pydantic import StrictBool
+from pydantic import BaseModel, StrictBool
 
 from . import views
 from .engine import (
@@ -35,13 +36,27 @@ from .platform import (
 from .storage import disk_rows, volumes
 
 
+class QueueData(BaseModel):
+    """Whether the one-shot request was accepted by the host."""
+
+    queued: bool
+
+
+class RunStatusData(BaseModel):
+    """Read-only state shown by the plugin page."""
+
+    running: bool
+    queued: bool
+    error: str = ""
+
+
 class WatchedCleanup(_PluginBase):
     """定时检查触发条件，按同季观看进度推进订阅并移除符合条件的文件。"""
 
     plugin_name = "已看剧集清理"
     plugin_desc = "按存储或在库集数条件，依据 Plex 已看进度管理在订与已完成剧季，清理媒体库文件。"
     plugin_icon = "watchedcleanup.png"
-    plugin_version = "1.3.0"
+    plugin_version = "1.3.1"
     plugin_author = "zyk1172"
     author_url = "https://github.com/zyk1172"
     plugin_config_prefix = "watchedcleanup_"
@@ -136,6 +151,7 @@ class WatchedCleanup(_PluginBase):
                 "auth": "bear",
                 "dependencies": admin,
                 "summary": "手动清理或检查可清理文件",
+                "response_model": Response[QueueData],
             },
             {
                 "path": "/run-status",
@@ -144,16 +160,17 @@ class WatchedCleanup(_PluginBase):
                 "auth": "bear",
                 "dependencies": admin,
                 "summary": "查询清理任务状态",
+                "response_model": Response[RunStatusData],
             },
         ]
 
-    def queue_once(self, preview: Annotated[StrictBool, Body(embed=True)] = True):
+    def queue_once(self, preview: Annotated[StrictBool, Body(embed=True)] = True) -> Response[QueueData]:
         """使用宿主调度器提交一次性任务。手动执行沿用已保存的清理条件和开关。"""
         with self._run_gate:
             if self._stopped or (not preview and not self.get_state()):
                 raise HTTPException(409, "请先在设置中启用插件并保存")
             if self._running or self._manual_ticket:
-                return {"success": True, "message": "已有任务在处理", "data": {"queued": False}}
+                return Response[QueueData](success=True, message="已有任务在处理", data=QueueData(queued=False))
             ticket = uuid4().hex
             self._manual_ticket = ticket
             is_preview = preview or self._config.get("dry_run") is not False
@@ -167,18 +184,17 @@ class WatchedCleanup(_PluginBase):
                     self._manual_ticket = None
             logger.warning("已看剧集清理调度器未能接受手动任务")
             raise HTTPException(503, "本次任务暂未提交")
-        return {"success": True, "message": "任务已提交", "data": {"queued": True}}
+        return Response[QueueData](success=True, message="任务已提交", data=QueueData(queued=True))
 
-    def run_status(self):
+    def run_status(self) -> Response[RunStatusData]:
+        """Use the host response envelope, including message even when empty."""
         with self._run_gate:
-            return {
-                "success": True,
-                "data": {
-                    "running": self._running,
-                    "queued": bool(self._manual_ticket) and not self._running,
-                    "error": "",
-                },
-            }
+            return Response[RunStatusData](
+                success=True,
+                data=RunStatusData(
+                    running=self._running, queued=bool(self._manual_ticket) and not self._running
+                ),
+            )
 
     def get_service(self):
         if not self.get_state() or not self._trigger:
@@ -343,7 +359,9 @@ class WatchedCleanup(_PluginBase):
         return disks, subs, history, manual
 
     def get_page(self):
-        return views.page(self._config, *self._data(), self.run_status()["data"], self.__class__.__name__)
+        return views.page(
+            self._config, *self._data(), self.run_status().data.model_dump(), self.__class__.__name__
+        )
 
     def get_dashboard_meta(self):
         return [{"key": "storage", "name": "已看剧集清理"}]

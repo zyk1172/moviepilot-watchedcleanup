@@ -5,48 +5,65 @@ from collections import defaultdict
 from dataclasses import replace
 from inspect import signature
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
+# Rebase is a required part of the host mutation contract (MoviePilot >= 3.3.1).
+# Keep the host types needed by the Chain calls narrowly scoped; no direct DB sessions.
+from app.application import mediaserver
+from app.application.subscription.contract import build_subscribe_meta
+from app.application.subscription.mutation import SubscriptionActor, SyncSubscriptionMutationService
+from app.application.subscription.priority import prepare_subscribe_progress_fields
+from app.chain.media import MediaChain
 from app.chain.subscribe import SubscribeChain
-from app.db.models.subscribe import Subscribe
-from app.db.models.subscribehistory import SubscribeHistory
-from app.db.models.transferhistory import TransferHistory
+from app.chain.subscribe.identity import subscribe_recognize_kwargs
+from app.db.oper.downloadhistory import DownloadHistoryOper
+from app.db.oper.subscribe import SubscribeOper
+from app.db.oper.subscribehistory import SubscribeHistoryOper
+from app.db.oper.transferhistory import TransferHistoryOper
+from app.runtime.loop import main_loop_registry
+from app.schemas.query import (
+    DownloadHistoryFilter,
+    QueryPageRequest,
+    SubscriptionFilter,
+    SubscriptionHistoryFilter,
+    TransferHistoryFilter,
+)
 from app.schemas.types import MediaType, SystemConfigKey
-from sqlalchemy import String, cast, func, select
 
 from .evidence import PlexEvidence, current_record, eligible, record_for, snapshot
-from .legacy import (
-    advance_legacy,
-    get_session_factory,
-    legacy_identity,
-    media_columns,
-    normalize_row,
-    select_media,
-    v2_subscription,
-)
-from .platform import V3, MediaServerHelper, settings
+from .platform import MediaServerHelper, settings
 from .storage import VIDEO, Blocked, absolute, mappings
 
-if V3:
-    from app.application import mediaserver
-    from app.application.subscription.contract import build_subscribe_meta
-    from app.application.subscription.mutation import SubscriptionActor, SyncSubscriptionMutationService
-    from app.application.subscription.priority import prepare_subscribe_progress_fields
-    from app.chain.media import MediaChain
-    from app.chain.subscribe.identity import subscribe_recognize_kwargs
-    from app.db.oper.downloadhistory import DownloadHistoryOper
-    from app.db.oper.subscribe import SubscribeOper
-    from app.db.oper.transferhistory import TransferHistoryOper
-    from app.runtime.loop import main_loop_registry
-    from app.schemas.query import DownloadHistoryFilter, QueryPageRequest, TransferHistoryFilter
+MediaServerQueryError = getattr(mediaserver, "MediaServerQueryError", Blocked)
 
-    REBASE_SUPPORTED = "rebase" in signature(SyncSubscriptionMutationService.update).parameters
-    MediaServerQueryError = getattr(mediaserver, "MediaServerQueryError", Blocked)
-else:
-    from app.db.downloadhistory_oper import DownloadHistoryOper
-    from app.db.models.downloadhistory import DownloadHistory
-    from app.db.subscribe_oper import SubscribeOper
 
-    REBASE_SUPPORTED = False
+def media_identity(row):
+    """Require the V3 source/ID pair and normalize the historical TMDB alias."""
+    source, media_id = row.media_source, row.media_id
+    if not source or not media_id:
+        return None, None
+    return ("themoviedb" if source == "tmdb" else str(source)), str(media_id)
+
+
+def query_rows(oper, filters, label):
+    """Read a complete host query via its paginated Oper contract; fail closed on an incomplete scan."""
+    page = 1
+    expected_count = None
+    seen = set()
+    while True:
+        rows, count = oper().query(filters, QueryPageRequest(page=page, count=200))
+        if expected_count is None:
+            expected_count = count
+        page_ids = {row.id for row in rows}
+        if count != expected_count or len(page_ids) != len(rows) or page_ids & seen:
+            raise Blocked(f"{label}分页期间发生变化")
+        seen.update(page_ids)
+        yield from rows
+        if len(seen) == expected_count:
+            return
+        if not rows or len(seen) > expected_count:
+            raise Blocked(f"{label}分页不完整")
+        page += 1
 
 
 class TorrentInventory:
@@ -59,16 +76,16 @@ class TorrentInventory:
 
 class MoviePilot:
     def __init__(self, systemconfig):
+        # A manually installed copy must not fall back to a non-atomic subscription update.
+        if "rebase" not in signature(SyncSubscriptionMutationService.update).parameters:
+            raise Blocked("需升级至支持安全订阅事务合并的 MoviePilot V3.3.1 或以上")
         self.system = systemconfig
         self.chain = SubscribeChain()
-        if V3:
-            self.history = TransferHistoryOper()
-        self.download_history = DownloadHistoryOper()
 
     def choices(self):
         roots, downloads = set(), set()
         for item in self.system.get(SystemConfigKey.Directories) or []:
-            if item.get("library_storage", "local" if not V3 else None) == "local" and item.get("library_path"):
+            if item.get("library_storage") == "local" and item.get("library_path"):
                 roots.add(str(absolute(item["library_path"])))
             if item.get("storage") in ("local", None, "") and item.get("download_path"):
                 downloads.add(str(absolute(item["download_path"])))
@@ -83,68 +100,87 @@ class MoviePilot:
 
     @staticmethod
     def subscriptions():
-        rows = SubscribeOper().list(state="R")
-        subscriptions = rows if V3 else map(normalize_row, rows)
-        return [sub for sub in subscriptions if eligible(sub)]
+        """Return eligible active subscriptions through the host Oper."""
+        return [sub for sub in SubscribeOper().list(state="R") if eligible(sub)]
+
+    @staticmethod
+    def current_seasons(season=None):
+        """Include paused and other current subscriptions; archives must never take precedence."""
+        return {
+            (*media_identity(sub), sub.season)
+            for sub in query_rows(
+                SubscribeOper, SubscriptionFilter(media_types=(MediaType.TV,), season=season), "当前订阅"
+            )
+        }
 
     def managed_subscriptions(self):
+        """Read completion history and verify local transfer evidence via host query contracts."""
         active = self.subscriptions()
-        with get_session_factory()() as session:
-            # 用实际保存的季号筛选成功整理的本地视频记录。Plex 和文件在清理时复核。
-            history, transfer = SubscribeHistory, TransferHistory
-            if V3:
-                identity = (transfer.media_source == history.media_source) & (
-                    transfer.media_id == history.media_id
+        active_seasons = self.current_seasons()
+        seen = set()
+        transfers = {}
+        for row in query_rows(
+            SubscribeHistoryOper, SubscriptionHistoryFilter(media_types=(MediaType.TV,)), "订阅历史"
+        ):
+            sub = self.completed_target(row)
+            if not eligible(sub):
+                continue
+            season = (sub.media_source, sub.media_id, sub.season)
+            key = (*season, sub.episode_group or "")
+            if season in active_seasons or key in seen:
+                continue
+            identity = season[:2]
+            if identity not in transfers:
+                filters = TransferHistoryFilter(
+                    media_source=sub.media_source,
+                    media_id=sub.media_id,
+                    media_types=(MediaType.TV,),
+                    status=True,
                 )
-            else:
-                source, media_id = media_columns(history)
-                transfer_source, transfer_id = media_columns(transfer)
-                identity = (source == transfer_source) & (media_id == transfer_id)
-            match = select(transfer.id).where(
-                identity,
-                transfer.type == history.type,
-                transfer.status.is_(True),
-                transfer.dest_storage == "local",
-                transfer.src != "",
-                transfer.dest != "",
-                transfer.episodes != "",
-                transfer.seasons.like("S%"),
-                func.ltrim(func.substr(transfer.seasons, 2), "0") == cast(history.season, String),
-                func.coalesce(transfer.episode_group, "") == func.coalesce(history.episode_group, ""),
-            )
-            query = (
-                select(history)
-                .where(history.type == MediaType.TV.value, history.season > 0, match.exists())
-                .order_by(history.date.desc(), history.id.desc())
-            )
-            current = session.scalars(select(Subscribe).where(Subscribe.type == MediaType.TV.value))
-            active_seasons = {(*legacy_identity(sub), sub.season) for sub in current}
-            seen = set()
-            for row in session.scalars(query):
-                sub = self.completed_target(row)
-                season = (sub.media_source, sub.media_id, sub.season)
-                key = (*season, sub.episode_group or "")
-                if eligible(sub) and season not in active_seasons and key not in seen:
+                transfers[identity] = list(self.history_rows(filters))
+            # Match the original discovery scope, including exact identity, season and episode group.
+            # File-level evidence is revalidated by records()/check_record() before any removal.
+            for transfer in transfers[identity]:
+                season_text = transfer.seasons or ""
+                if (
+                    transfer.status
+                    and transfer.dest_storage == "local"
+                    and transfer.src
+                    and transfer.dest
+                    and transfer.episodes
+                    and season_text.startswith("S")
+                    and season_text[1:].isdigit()
+                    and int(season_text[1:]) == sub.season
+                    and media_identity(transfer) == identity
+                    and (transfer.episode_group or "") == (sub.episode_group or "")
+                ):
                     active.append(sub)
                     seen.add(key)
-        return active
+                    break
+        # The Oper calls each have their own read transaction. A newly subscribed season wins.
+        latest_seasons = self.current_seasons()
+        return [
+            sub
+            for sub in active
+            if sub.state != "completed" or (*media_identity(sub), sub.season) not in latest_seasons
+        ]
 
     @staticmethod
     def completed_target(row):
-        sub = normalize_row(row)
-        if sub:
-            sub.state = "completed"
-            sub.manual_total_episode = None
-        return sub
+        """Convert the Oper result using its public dictionary, never ORM column introspection."""
+        if row is None:
+            return None
+        source, media_id = media_identity(row)
+        data = row.to_dict()
+        data.update(media_source=source, media_id=media_id, state="completed", manual_total_episode=None)
+        return SimpleNamespace(**data)
 
     def get_completed(self, sub):
-        with get_session_factory()() as session:
-            active = select_media(Subscribe, sub).where(
-                Subscribe.type == MediaType.TV.value, Subscribe.season == sub.season
-            )
-            if session.scalar(active.limit(1)) is not None:
-                raise Blocked("该剧季已有在订记录")
-            return self.completed_target(session.get(SubscribeHistory, sub.id))
+        """Re-read the selected history and reject a current subscription, regardless of state."""
+        row = self.completed_target(SubscribeHistoryOper().get_by_id(sub.id))
+        if (*media_identity(sub), sub.season) in self.current_seasons(sub.season):
+            raise Blocked("该剧季已有在订记录")
+        return row
 
     @staticmethod
     def plex(config):
@@ -156,24 +192,10 @@ class MoviePilot:
         )
 
     def history_rows(self, filters):
-        page = 1
-        while True:
-            rows, count = self.history.query(filters, QueryPageRequest(page=page, count=200))
-            yield from rows
-            if page * 200 >= count:
-                return
-            if not rows:
-                raise Blocked("整理记录分页不完整")
-            page += 1
+        """Iterate complete transfer history through its public query."""
+        return query_rows(TransferHistoryOper, filters, "整理记录")
 
     def records(self, sub):
-        if not V3:
-            with get_session_factory()() as session:
-                query = select_media(TransferHistory, sub).where(TransferHistory.status.is_(True))
-                for row in session.scalars(query):
-                    if record := record_for(sub, normalize_row(row)):
-                        yield record
-            return
         filters = TransferHistoryFilter(
             media_source=sub.media_source, media_id=sub.media_id, media_types=(MediaType.TV,), status=True
         )
@@ -182,14 +204,7 @@ class MoviePilot:
                 yield record
 
     def check_record(self, sub, record):
-        if V3:
-            rows = self.history_rows(TransferHistoryFilter(dest=record.dest, status=True))
-        else:
-            with get_session_factory()() as session:
-                query = select(TransferHistory).where(
-                    TransferHistory.dest == record.dest, TransferHistory.status.is_(True)
-                )
-                rows = [normalize_row(row) for row in session.scalars(query)]
+        rows = self.history_rows(TransferHistoryFilter(dest=record.dest, status=True))
         matches = []
         for row in rows:
             match = record_for(sub, row)
@@ -207,7 +222,7 @@ class MoviePilot:
         candidates = set()
         if record.downloader and record.download_hash:
             candidates.add((record.downloader, record.download_hash))
-        for item in self.download_history.get_files_by_fullpath(record.src):
+        for item in DownloadHistoryOper().get_files_by_fullpath(record.src):
             if item.state != 1:
                 continue
             if not item.downloader or not item.download_hash:
@@ -273,35 +288,20 @@ class MoviePilot:
         raise Blocked("整理记录的种子不包含当前原件，无法确认正确种子的完整清单")
 
     def download_candidates(self, sub, episodes):
-        season = f"S{sub.season:02}"
-        if V3:
-            rows, count = self.download_history.query(
-                DownloadHistoryFilter(
-                    media_source=sub.media_source,
-                    media_id=sub.media_id,
-                    media_types=(MediaType.TV,),
-                    seasons=season,
-                    episodes=episodes,
-                ),
-                QueryPageRequest(page=1, count=200),
-            )
-            if count > len(rows):
-                raise Blocked("候选下载记录过多，无法唯一确认种子")
-            return rows
-        query = (
-            select_media(DownloadHistory, sub)
-            .where(
-                DownloadHistory.seasons == season,
-                DownloadHistory.episodes == episodes,
-                DownloadHistory.type == MediaType.TV.value,
-            )
-            .limit(201)
+        """Use the host's bounded download-history query, rejecting incomplete results."""
+        rows, count = DownloadHistoryOper().query(
+            DownloadHistoryFilter(
+                media_source=sub.media_source,
+                media_id=sub.media_id,
+                media_types=(MediaType.TV,),
+                seasons=f"S{sub.season:02}",
+                episodes=episodes,
+            ),
+            QueryPageRequest(page=1, count=200),
         )
-        with get_session_factory()() as session:
-            rows = list(session.scalars(query))
-            if len(rows) > 200:
-                raise Blocked("候选下载记录过多，无法唯一确认种子")
-            return [row for row in rows if legacy_identity(row) == (str(sub.media_source), str(sub.media_id))]
+        if count > len(rows):
+            raise Blocked("候选下载记录过多，无法唯一确认种子")
+        return rows
 
     def torrents_by_source(self, source, inventories):
         """以宿主已映射的内容路径缩小候选，清单仍须另行核对。"""
@@ -366,14 +366,10 @@ class MoviePilot:
         return videos
 
     def get(self, sid):
-        return self.chain.subscription_repository.get(sid) if V3 else v2_subscription(sid)
+        return self.chain.subscription_repository.get(sid)
 
     def advance(self, sub, target):
         """在宿主锁定当前行后重新校验，防止覆盖人工操作或重新创建的订阅。"""
-
-        if not REBASE_SUPPORTED:
-            advance_legacy(sub, target)
-            return
 
         def rebase(current):
             if (
@@ -398,18 +394,10 @@ class MoviePilot:
 
     def refresh(self, sub):
         """在宿主事件循环可用时，使用与网页版一致的媒体识别入口。"""
-        loop = main_loop_registry.current if REBASE_SUPPORTED else None
+        loop = main_loop_registry.current
         if loop is not None and loop.is_running():
             self.refresh_from_media(sub, loop)
             return
-        if not V3:
-            with get_session_factory()() as session:
-                raw = session.get(Subscribe, sub.id)
-                current = normalize_row(raw)
-                if not eligible(current) or snapshot(current) != snapshot(sub):
-                    raise Blocked("订阅状态或起始集已变化")
-                session.expunge(raw)
-            sub = raw
         info = self.chain.refresh_subscribe_progress(sub, scene="watchedcleanup")
         if not info.get("updated") and info.get("reason") != "unchanged":
             messages = {
