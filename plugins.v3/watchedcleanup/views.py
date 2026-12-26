@@ -322,7 +322,7 @@ def form(servers, roots, subs):
             "power",
             grid(enabled, toggle("dry_run", "仅检查（保留订阅和文件）")),
             alert(
-                "正式清理会移除符合规则的库内视频。其他插件可能联动处理下载原件和任务。",
+                "正式清理会直接移除库内视频。存储允许时请继续做种，启用前请核对其他插件的删除联动。",
                 "warning",
                 show="enabled === true && dry_run === false",
             ),
@@ -357,7 +357,9 @@ def form(servers, roots, subs):
             "通知与首次检查",
             "bell-outline",
             grid(toggle("notify", "发送清理结果通知"), toggle("once", "保存后检查可清理文件")),
-            form_label("检查结果可在插件详情页查看。", "text-caption text-medium-emphasis"),
+            form_label(
+                "首次使用建议保留「仅检查」，保存后到插件详情页核对结果。", "text-caption text-medium-emphasis"
+            ),
         ),
     ]
     return [node("VForm", children=sections, **{"class": "d-flex flex-column ga-3"})], dict(DEFAULTS)

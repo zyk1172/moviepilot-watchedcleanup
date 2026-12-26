@@ -52,6 +52,11 @@ def test_loader(ui_nodes):
         assert panel["props"]["aria-labelledby"] == tab["props"]["id"]
         assert panel["content"][0]["props"]["model"] == field
     assert any(item["text"] == "暂无可管理的剧季。" for item in settings)
+    warning = next(
+        item for item in settings if item["component"] == "VAlert" and item["props"].get("type") == "warning"
+    )
+    assert warning["props"]["show"] == "enabled === true && dry_run === false"
+    assert "存储允许时请继续做种" in warning["content"][0]["text"]
     assert plugin.get_service() == []
     assert {route["path"] for route in plugin.get_api()} == {"/run-once", "/run-status"}
     plugin.init_plugin({"enabled": True})
